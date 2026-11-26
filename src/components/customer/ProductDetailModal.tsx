@@ -20,6 +20,9 @@ import {
   Bot,
   Loader2,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
+  Package,
 } from 'lucide-react';
 
 interface ProductDetailModalProps {
@@ -36,8 +39,16 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const { addToCart, formatPrice, vendors, currentUser, addReview } = useStore();
 
   const [activeTab, setActiveTab] = useState<'details' | 'reviews' | 'ai-advisor'>('details');
+  const [selectedImageIdx, setSelectedImageIdx] = useState(0);
+  const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
   const [quantity, setQuantity] = useState(1);
   const [addedSuccess, setAddedSuccess] = useState(false);
+
+  React.useEffect(() => {
+    setSelectedImageIdx(0);
+    setFailedImages({});
+    setQuantity(1);
+  }, [product?.id]);
 
   // Review Form State
   const [newRating, setNewRating] = useState(5);
@@ -70,7 +81,16 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   if (!product) return null;
 
   const vendor = vendors.find((v) => v.id === product.vendorId);
-  const hasDiscount = product.originalPrice && product.originalPrice > product.price;
+  const galleryImages =
+    product.images && product.images.length > 0
+      ? product.images
+      : product.image
+      ? [product.image]
+      : [];
+  const safeImageIdx =
+    galleryImages.length > 0 ? Math.min(selectedImageIdx, galleryImages.length - 1) : 0;
+  const activeImageUrl = galleryImages[safeImageIdx] || '';
+  const hasDiscount = Boolean(product.originalPrice && product.originalPrice > product.price);
   const isOutOfStock = product.stock <= 0;
   const reviews: Review[] = product.reviews || [];
 
@@ -246,18 +266,91 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
           {/* TAB 1: PRODUCT DETAILS & PURCHASE */}
           {activeTab === 'details' && (
             <div className="grid grid-cols-1 md:grid-cols-2">
-              {/* Product Image Section */}
-              <div className="p-6 bg-slate-50 flex flex-col justify-between border-b md:border-b-0 md:border-r border-slate-200">
-                <div className="relative aspect-square rounded-2xl overflow-hidden bg-white border border-slate-200 shadow-inner">
-                  <img
-                    src={product.image}
-                    alt={product.title}
-                    className="w-full h-full object-cover"
-                  />
-                  {hasDiscount && (
-                    <span className="absolute top-3 left-3 bg-orange-600 text-white font-extrabold text-xs px-2.5 py-1 rounded-md shadow-xs">
-                      SALE
-                    </span>
+              {/* Product Multi-Image Gallery Section */}
+              <div className="p-6 bg-slate-50 flex flex-col justify-between border-b md:border-b-0 md:border-r border-slate-200 space-y-3">
+                <div className="space-y-3">
+                  <div className="relative aspect-square rounded-2xl overflow-hidden bg-white border border-slate-200 shadow-inner">
+                    {activeImageUrl && !failedImages[safeImageIdx] ? (
+                      <img
+                        src={activeImageUrl}
+                        alt={product.title}
+                        onError={() =>
+                          setFailedImages((prev) => ({ ...prev, [safeImageIdx]: true }))
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-100 text-slate-400 gap-2">
+                        <Package className="w-12 h-12" />
+                        <span className="text-xs font-medium">Product preview unavailable</span>
+                      </div>
+                    )}
+
+                    {hasDiscount && (
+                      <span className="absolute top-3 left-3 bg-rose-600 text-white font-extrabold text-xs px-2.5 py-1 rounded-md shadow-xs">
+                        SALE
+                      </span>
+                    )}
+
+                    {galleryImages.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedImageIdx(
+                              (safeImageIdx - 1 + galleryImages.length) % galleryImages.length
+                            )
+                          }
+                          aria-label="Previous product photo"
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow-md flex items-center justify-center transition-colors"
+                        >
+                          <ChevronLeft className="w-5 h-5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedImageIdx((safeImageIdx + 1) % galleryImages.length)
+                          }
+                          aria-label="Next product photo"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow-md flex items-center justify-center transition-colors"
+                        >
+                          <ChevronRight className="w-5 h-5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {galleryImages.length > 1 && (
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {galleryImages.map((imgUrl, idx) => (
+                        <button
+                          key={`${imgUrl}-${idx}`}
+                          type="button"
+                          onClick={() => setSelectedImageIdx(idx)}
+                          aria-label={`View photo ${idx + 1}`}
+                          className={`w-16 h-16 rounded-xl overflow-hidden border-2 shrink-0 bg-white transition-all ${
+                            idx === safeImageIdx
+                              ? 'border-orange-600 ring-2 ring-orange-200'
+                              : 'border-slate-200 hover:border-slate-300 opacity-80 hover:opacity-100'
+                          }`}
+                        >
+                          {!failedImages[idx] ? (
+                            <img
+                              src={imgUrl}
+                              alt={`${product.title} thumbnail ${idx + 1}`}
+                              onError={() =>
+                                setFailedImages((prev) => ({ ...prev, [idx]: true }))
+                              }
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center bg-slate-100 text-slate-400">
+                              <Package className="w-5 h-5" />
+                            </div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
 
@@ -339,19 +432,35 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   </p>
 
                   {/* Vendor Details */}
-                  {vendor && (
+                  {vendor ? (
                     <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center gap-3">
-                      <img
-                        src={vendor.logo}
-                        alt={vendor.storeName}
-                        className="w-10 h-10 rounded-lg object-cover"
-                      />
+                      {vendor.logo ? (
+                        <img
+                          src={vendor.logo}
+                          alt={vendor.storeName}
+                          className="w-10 h-10 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0">
+                          <Store className="w-5 h-5" />
+                        </div>
+                      )}
                       <div className="text-xs min-w-0">
                         <div className="font-bold text-slate-900 flex items-center gap-1">
                           <Store className="w-3 h-3 text-blue-600" />
                           {vendor.storeName}
                         </div>
                         <div className="text-slate-500 truncate">{vendor.city}</div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0">
+                        <Store className="w-5 h-5" />
+                      </div>
+                      <div className="text-xs min-w-0">
+                        <div className="font-bold text-slate-900">{product.vendorName}</div>
+                        <div className="text-slate-500">Approved MegaMarket Merchant</div>
                       </div>
                     </div>
                   )}
@@ -463,12 +572,11 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       <span className="w-12 font-semibold text-slate-700 flex items-center gap-1">
                         {stars} <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
                       </span>
-                      <div className="flex-1 h-2.5 bg-slate-200 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-amber-400 rounded-full transition-all duration-500"
-                          style={{ width: `${percentage}%` }}
-                        ></div>
-                      </div>
+                      <progress
+                        value={percentage}
+                        max={100}
+                        className="flex-1 h-2.5 rounded-full overflow-hidden accent-amber-400 bg-slate-200"
+                      />
                       <span className="w-8 text-right text-slate-500 text-[11px] font-mono">
                         {count}
                       </span>

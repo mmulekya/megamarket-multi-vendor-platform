@@ -1,13 +1,18 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { randomBytes } from 'node:crypto';
 import { dbHelpers } from '../db/index.ts';
+
+export let sessionSecretProblem = false;
 
 function getSessionSecret(): string {
   const secret = process.env.SESSION_SECRET;
   if (process.env.NODE_ENV === 'production') {
     if (!secret || secret.trim().length < 32) {
-      console.error('Configuration Error: Missing required environment variable: SESSION_SECRET must be at least 32 characters in production.');
-      process.exit(1);
+      // Do NOT exit: the API is blocked (503) while this problem exists, so this throw-away secret is never used for real sessions.
+      sessionSecretProblem = true;
+      console.error('Configuration Error: SESSION_SECRET must be set to at least 32 characters in production.');
+      return randomBytes(48).toString('hex');
     }
     return secret.trim();
   }
@@ -48,7 +53,7 @@ export function createSessionToken(payload: AuthSessionPayload): string {
 }
 
 /**
- * Set HTTP-Only, Secure, SameSite Session Cookie that expires with the JWT token
+ * Set HTTP-Only, SameSite Session Cookie
  */
 export function setSessionCookie(res: Response, token: string): void {
   const maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days in ms

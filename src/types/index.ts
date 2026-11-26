@@ -11,6 +11,9 @@ export interface User {
   phoneNumber: string;
   role: UserRole;
   vendorId?: string; // Links to Vendor profile if role === 'vendor'
+  shopName?: string;
+  vendorStatus?: VendorStatus;
+  emailVerified?: boolean;
   createdAt: string;
 }
 
@@ -28,6 +31,8 @@ export interface Vendor {
   createdAt: string;
   rating: number;
   totalSales: number;
+  ownerName?: string;
+  ownerEmail?: string;
 }
 
 export interface Category {
@@ -56,6 +61,7 @@ export interface Product {
   vendorName: string;
   categoryId: string;
   categoryName: string;
+  categorySlug?: string;
   title: string;
   slug: string;
   description: string;

@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useStore } from '../../context/StoreContext';
+import type { VendorProductImagePayload } from '../../context/StoreContext';
 import { OrderStatus, Product } from '../../types';
+import { compressProductImage } from '../../utils/imageCompressor';
 import {
   Store,
   Package,
@@ -16,26 +18,36 @@ import {
   Clock,
   AlertTriangle,
   Upload,
-  Image as ImageIcon,
-  ShieldAlert,
-  Bug,
   Save,
-  Sliders,
   Sparkles,
   Loader2,
   LogOut,
   ArrowLeft,
+  X,
+  RefreshCw,
 } from 'lucide-react';
 
 interface VendorDashboardProps {
   onBackToStore?: () => void;
 }
 
+interface EditablePhotoSlot {
+  key: string;
+  previewUrl: string;
+  existingPosition?: number;
+  dataUrl?: string;
+  sizeBytes?: number;
+  dimensions?: string;
+}
+
 export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore }) => {
   const {
     currentUser,
     currentVendor,
-    products,
+    vendorProducts,
+    isVendorProductsLoading,
+    vendorProductsError,
+    refreshVendorProducts,
     categories,
     addProduct,
     updateProduct,
@@ -49,11 +61,13 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     loginWithEmail,
     isCurrentUserRootAdmin,
     promptLogout,
+    showToast,
   } = useStore();
 
   const [activeTab, setActiveTab] = useState<'products' | 'orders' | 'profile'>('products');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [feedbackBanner, setFeedbackBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Real vendor onboarding form state (when user has not launched a store yet)
   const [onboardingForm, setOnboardingForm] = useState({
@@ -61,9 +75,10 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     description: '',
     phone: currentUser?.phoneNumber || '+254 7',
     city: 'Nairobi',
-    logo: 'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80',
+    logo: '',
   });
   const [vendorSignInEmail, setVendorSignInEmail] = useState('');
+  const [vendorSignInPassword, setVendorSignInPassword] = useState('');
   const [onboardingMessage, setOnboardingMessage] = useState<string | null>(null);
 
   // Form State for Add / Edit Product
@@ -71,14 +86,19 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     title: '',
     categoryId: categories[0]?.id || 'cat-1',
     description: '',
-    price: 1000,
-    originalPrice: 1200,
+    price: 1500,
+    originalPrice: '' as string | number,
     stock: 10,
-    image: 'https://images.unsplash.com/photo-1546868871-7041f2a55e12?w=800&auto=format&fit=crop&q=80',
     isActive: true,
-    // File upload size state for compression optimization
-    rawFileSize: 4.2, // MB
+    isFeatured: false,
   });
+  const [photoSlots, setPhotoSlots] = useState<EditablePhotoSlot[]>([]);
+  const [isProcessingPhotos, setIsProcessingPhotos] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
+  const [busyProductId, setBusyProductId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Store Profile Form State
   const [profileForm, setProfileForm] = useState({
@@ -89,22 +109,47 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     city: currentVendor?.city || '',
   });
 
+  useEffect(() => {
+    if (currentVendor) {
+      setProfileForm({
+        storeName: currentVendor.storeName || '',
+        description: currentVendor.description || '',
+        logo: currentVendor.logo || '',
+        phone: currentVendor.phone || '',
+        city: currentVendor.city || '',
+      });
+    }
+  }, [currentVendor?.id]);
+
+  useEffect(() => {
+    if (currentUser?.role === 'vendor' && currentVendor?.status === 'approved') {
+      void refreshVendorProducts();
+    }
+  }, [currentUser?.role, currentVendor?.id, currentVendor?.status]);
+
+  const notify = (text: string, type: 'success' | 'error' = 'success') => {
+    setFeedbackBanner({ type, text });
+    showToast(text);
+    window.setTimeout(() => {
+      setFeedbackBanner((prev) => (prev?.text === text ? null : prev));
+    }, 5000);
+  };
+
   const handleCreateRealStore = (e: React.FormEvent) => {
     e.preventDefault();
     if (!onboardingForm.storeName.trim()) {
-      alert('Please enter a store name.');
+      setOnboardingMessage('Please enter a store name.');
       return;
     }
     const res = createVendorProfileForCurrentUser(onboardingForm);
     setOnboardingMessage(res.message);
-    alert(res.message);
+    showToast(res.message);
   };
 
   const handleVendorEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!vendorSignInEmail.trim()) return;
-    const res = await loginWithEmail(vendorSignInEmail);
-    alert(res.message);
+    if (!vendorSignInEmail.trim() || !vendorSignInPassword) return;
+    const res = await loginWithEmail(vendorSignInEmail.trim(), vendorSignInPassword);
     if (!res.success) {
       setOnboardingMessage(res.message);
     }
@@ -123,7 +168,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
               </div>
               <h1 className="text-2xl sm:text-3xl font-black">Launch Your Verified Merchant Store</h1>
               <p className="text-blue-100 text-xs sm:text-sm max-w-xl leading-relaxed">
-                All demo vendors have been erased. This space is exclusively dedicated for real merchants to register, list real inventory, receive M-Pesa orders, and start selling.
+                This space is exclusively dedicated for real merchants to register, list real inventory, receive M-Pesa orders, and start selling.
               </p>
             </div>
 
@@ -133,7 +178,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                   type="button"
                   onClick={onBackToStore}
                   aria-label="Back to store"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-bold transition-colors min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-blue-900"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-bold transition-colors min-h-[44px]"
                 >
                   <ArrowLeft className="w-4 h-4 shrink-0" />
                   <span>Back to store</span>
@@ -143,7 +188,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 type="button"
                 onClick={promptLogout}
                 aria-label="Log out"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 focus-visible:ring-offset-2 focus-visible:ring-offset-blue-900"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors min-h-[44px]"
               >
                 <LogOut className="w-4 h-4 shrink-0" />
                 <span>Log out</span>
@@ -152,20 +197,24 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           </div>
         </div>
 
-        {/* Root Administrator Notice if administrator is viewing */}
         {isCurrentUserRootAdmin && (
           <div className="p-4 bg-purple-50 rounded-2xl border border-purple-200 text-purple-950 flex items-start gap-3 text-xs">
             <CheckCircle2 className="w-5 h-5 text-purple-600 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <span className="font-bold text-purple-900">Administrator Session</span>
               <p className="text-purple-800 leading-relaxed">
-                You are logged in as the platform administrator. Real merchants who sign up will appear in your Admin Panel for approval. You can also launch an official marketplace flagship shop below.
+                You are logged in as the platform administrator. Real merchants who sign up will appear in your Admin Panel for approval.
               </p>
             </div>
           </div>
         )}
 
-        {/* Real Merchant Store Creation Card */}
+        {onboardingMessage && (
+          <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 text-xs font-semibold">
+            {onboardingMessage}
+          </div>
+        )}
+
         <div className="bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-xs space-y-6">
           <div className="border-b border-slate-100 pb-4">
             <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
@@ -231,34 +280,19 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
 
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Store Logo URL (Optional)
+                  Store Description & Dispatch Location *
                 </label>
                 <input
-                  type="url"
-                  placeholder="https://..."
-                  value={onboardingForm.logo}
+                  type="text"
+                  required
+                  placeholder="Describe your merchandise and dispatch location..."
+                  value={onboardingForm.description}
                   onChange={(e) =>
-                    setOnboardingForm({ ...onboardingForm, logo: e.target.value })
+                    setOnboardingForm({ ...onboardingForm, description: e.target.value })
                   }
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs font-mono"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs"
                 />
               </div>
-            </div>
-
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">
-                Store Description & Products Offered *
-              </label>
-              <textarea
-                rows={3}
-                required
-                placeholder="Describe your merchandise, brand heritage, and dispatch location in East Africa..."
-                value={onboardingForm.description}
-                onChange={(e) =>
-                  setOnboardingForm({ ...onboardingForm, description: e.target.value })
-                }
-                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs"
-              />
             </div>
 
             <div className="pt-2">
@@ -275,17 +309,26 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           {/* Existing Real Vendor Sign-In */}
           <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
             <span className="text-slate-500">Already registered as a real vendor?</span>
-            <form onSubmit={handleVendorEmailSignIn} className="flex items-center gap-2">
+            <form onSubmit={handleVendorEmailSignIn} className="flex flex-wrap items-center gap-2">
               <input
                 type="email"
+                required
                 placeholder="Enter vendor email..."
                 value={vendorSignInEmail}
                 onChange={(e) => setVendorSignInEmail(e.target.value)}
-                className="px-3 py-1.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs"
+                className="px-3 py-1.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs min-h-[38px]"
+              />
+              <input
+                type="password"
+                required
+                placeholder="Password..."
+                value={vendorSignInPassword}
+                onChange={(e) => setVendorSignInPassword(e.target.value)}
+                className="px-3 py-1.5 rounded-xl border border-slate-300 focus:border-blue-500 outline-none text-xs min-h-[38px]"
               />
               <button
                 type="submit"
-                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl whitespace-nowrap transition-colors min-h-[38px]"
               >
                 Sign In
               </button>
@@ -296,15 +339,8 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     );
   }
 
-  // Row-Level Multi-Tenancy: Filter strictly for THIS vendor's inventory!
-  // Mirrors: Product.objects.filter(vendor=request.user.vendor_profile)
-  const vendorProducts = products.filter((p) => p.vendorId === currentVendor.id);
-
-  // Orders containing items from this vendor
-  // Mirrors: OrderItem.objects.filter(vendor=request.user.vendor_profile)
   const vendorOrderRecords = getVendorOrders(currentVendor.id);
 
-  // Financial metrics
   const totalRevenue = vendorOrderRecords.reduce((sum, record) => {
     return (
       sum +
@@ -316,7 +352,6 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     return sum + record.items.reduce((itemSum, item) => itemSum + item.quantity, 0);
   }, 0);
 
-  // Handlers for Add / Edit
   const handleOpenAdd = () => {
     setEditingProduct(null);
     setProductForm({
@@ -324,12 +359,14 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
       categoryId: categories[0]?.id || 'cat-1',
       description: '',
       price: 1500,
-      originalPrice: 2000,
-      stock: 15,
-      image: 'https://images.unsplash.com/photo-1546868871-7041f2a55e12?w=800&auto=format&fit=crop&q=80',
+      originalPrice: '',
+      stock: 10,
       isActive: true,
-      rawFileSize: 3.8,
+      isFeatured: false,
     });
+    setPhotoSlots([]);
+    setPhotoError(null);
+    setFormError(null);
     setIsAddModalOpen(true);
   };
 
@@ -337,26 +374,84 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
     setEditingProduct(p);
     setProductForm({
       title: p.title,
-      categoryId: p.categoryId,
+      categoryId: p.categoryId || categories[0]?.id || 'cat-1',
       description: p.description,
       price: p.price,
-      originalPrice: p.originalPrice || p.price,
+      originalPrice: p.originalPrice ?? '',
       stock: p.stock,
-      image: p.image,
       isActive: p.isActive,
-      rawFileSize: p.imageMetadata ? p.imageMetadata.originalSizeBytes / (1024 * 1024) : 4.0,
+      isFeatured: Boolean(p.isFeatured),
     });
+
+    const existingUrls = p.images && p.images.length > 0 ? p.images : p.image ? [p.image] : [];
+    setPhotoSlots(
+      existingUrls.slice(0, 4).map((url, idx) => {
+        const match = url.match(/\/images\/(\d+)$/);
+        const existingPosition = match ? Number(match[1]) : idx;
+        return {
+          key: `existing-${p.id}-${existingPosition}-${idx}`,
+          previewUrl: url,
+          existingPosition,
+        };
+      })
+    );
+    setPhotoError(null);
+    setFormError(null);
     setIsAddModalOpen(true);
+  };
+
+  const handlePhotoFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    setPhotoError(null);
+    const remainingSlots = 4 - photoSlots.length;
+    if (remainingSlots <= 0) {
+      setPhotoError('You can attach at most 4 photos per product.');
+      e.target.value = '';
+      return;
+    }
+
+    const picked = Array.from(files).slice(0, remainingSlots);
+    if (files.length > remainingSlots) {
+      setPhotoError(`Only ${remainingSlots} more photo(s) allowed (maximum 4 per product).`);
+    }
+
+    setIsProcessingPhotos(true);
+    try {
+      const compressedList: EditablePhotoSlot[] = [];
+      for (const file of picked) {
+        const result = await compressProductImage(file);
+        compressedList.push({
+          key: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          previewUrl: result.dataUrl,
+          dataUrl: result.dataUrl,
+          sizeBytes: result.sizeBytes,
+          dimensions: result.dimensions,
+        });
+      }
+      setPhotoSlots((prev) => [...prev, ...compressedList].slice(0, 4));
+    } catch (err: any) {
+      setPhotoError(err?.message || 'Could not process one of the selected images.');
+    } finally {
+      setIsProcessingPhotos(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleRemovePhotoSlot = (slotKey: string) => {
+    setPhotoSlots((prev) => prev.filter((item) => item.key !== slotKey));
   };
 
   const [isGeneratingAiCopy, setIsGeneratingAiCopy] = useState(false);
 
   const handleGenerateAiCopy = async () => {
     if (!productForm.title.trim()) {
-      alert('Please enter a product title first so AI can generate the copy.');
+      setFormError('Please enter a product title first so AI can generate the description.');
       return;
     }
     setIsGeneratingAiCopy(true);
+    setFormError(null);
     try {
       const cat = categories.find((c) => c.id === productForm.categoryId);
       const res = await fetch('/api/gemini/generate-description', {
@@ -376,71 +471,97 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           description: data.description,
         }));
       }
-    } catch (err) {
-      console.error('Failed to generate AI copy:', err);
+    } catch {
+      setFormError('Could not generate AI description right now. You can type it manually.');
     } finally {
       setIsGeneratingAiCopy(false);
     }
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cat = categories.find((c) => c.id === productForm.categoryId);
+    setFormError(null);
 
-    // Simulated Pillow compression pipeline (4MB -> ~120KB, 800x800)
-    const compressedBytes = Math.round(110000 + Math.random() * 40000);
-
-    if (editingProduct) {
-      const res = updateProduct(editingProduct.id, {
-        title: productForm.title,
-        categoryId: productForm.categoryId,
-        categoryName: cat?.name || 'General',
-        description: productForm.description,
-        price: Number(productForm.price),
-        originalPrice: Number(productForm.originalPrice),
-        stock: Number(productForm.stock),
-        image: productForm.image,
-        isActive: productForm.isActive,
-        imageMetadata: {
-          originalSizeBytes: Math.round(productForm.rawFileSize * 1024 * 1024),
-          compressedSizeBytes: compressedBytes,
-          dimensions: '800x800',
-        },
-      });
-      alert(res.message);
-    } else {
-      const res = addProduct({
-        title: productForm.title,
-        slug: productForm.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        categoryId: productForm.categoryId,
-        categoryName: cat?.name || 'General',
-        description: productForm.description,
-        price: Number(productForm.price),
-        originalPrice: Number(productForm.originalPrice),
-        stock: Number(productForm.stock),
-        image: productForm.image,
-        isActive: productForm.isActive,
-        imageMetadata: {
-          originalSizeBytes: Math.round(productForm.rawFileSize * 1024 * 1024),
-          compressedSizeBytes: compressedBytes,
-          dimensions: '800x800',
-        },
-      });
-      alert(res.message);
+    if (photoSlots.length < 1 || photoSlots.length > 4) {
+      setFormError('Please attach between 1 and 4 product photos (JPEG, PNG, or WebP).');
+      return;
     }
 
-    setIsAddModalOpen(false);
+    const numericPrice = Math.round(Number(productForm.price));
+    if (!Number.isInteger(numericPrice) || numericPrice <= 0) {
+      setFormError('Selling price must be a positive whole number in KES.');
+      return;
+    }
+
+    const origRaw = String(productForm.originalPrice ?? '').trim();
+    const numericOriginal = origRaw ? Math.round(Number(origRaw)) : null;
+
+    const imagesPayload: VendorProductImagePayload[] = photoSlots.map((slot) =>
+      slot.dataUrl
+        ? { dataUrl: slot.dataUrl }
+        : { existingPosition: slot.existingPosition ?? 0 }
+    );
+
+    setIsSavingProduct(true);
+    try {
+      const payload = {
+        title: productForm.title.trim(),
+        categoryId: productForm.categoryId,
+        description: productForm.description.trim(),
+        price: numericPrice,
+        originalPrice: numericOriginal && numericOriginal > numericPrice ? numericOriginal : null,
+        stock: Math.max(0, Math.round(Number(productForm.stock) || 0)),
+        isActive: productForm.isActive,
+        isFeatured: productForm.isFeatured,
+        images: imagesPayload,
+      };
+
+      const res = editingProduct
+        ? await updateProduct(editingProduct.id, payload)
+        : await addProduct(payload);
+
+      if (!res.success) {
+        setFormError(res.message);
+        return;
+      }
+
+      setIsAddModalOpen(false);
+      notify(res.message, 'success');
+    } finally {
+      setIsSavingProduct(false);
+    }
+  };
+
+  const handleToggleActive = async (productId: string) => {
+    setBusyProductId(productId);
+    try {
+      const res = await toggleProductActive(productId);
+      notify(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setBusyProductId(null);
+    }
+  };
+
+  const handleConfirmDelete = async (productId: string) => {
+    setBusyProductId(productId);
+    try {
+      const res = await deleteProduct(productId);
+      setConfirmDeleteId(null);
+      notify(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setBusyProductId(null);
+    }
   };
 
   const handleUpdateProfile = (e: React.FormEvent) => {
     e.preventDefault();
     updateVendorProfile(currentVendor.id, profileForm);
-    alert('Shop profile updated successfully!');
+    notify('Shop profile updated successfully!', 'success');
   };
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-6 space-y-6">
-      {/* Vendor Status Banner (Approval / Suspension Notice) */}
+      {/* Status Banner */}
       {currentVendor.status === 'pending' && (
         <div className="p-4 bg-amber-50 rounded-2xl border border-amber-300 text-amber-950 flex items-start gap-3">
           <Clock className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
@@ -449,7 +570,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
               Store Pending Approval by the Administrator
             </div>
             <p>
-              Your store is registered and under review by the administrator. You can already add products and configure your catalog below. Once the administrator approves your store in the Admin Panel, your products will instantly go live on the public storefront!
+              Your store is registered and under review. Once the administrator approves your store in the Admin Panel, you can publish products live to the public storefront.
             </p>
           </div>
         </div>
@@ -461,21 +582,46 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           <div className="text-xs space-y-1">
             <div className="font-bold text-sm text-rose-900">Merchant Account Suspended</div>
             <p>
-              This shop has been temporarily suspended by the platform administrator for compliance
-              review. All active listings have been withdrawn from customer searches.
+              This shop has been suspended by the platform administrator. Active listings are hidden from customer searches.
             </p>
           </div>
+        </div>
+      )}
+
+      {feedbackBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+            feedbackBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <span>{feedbackBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedbackBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5"
+            aria-label="Close message"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
       {/* Top Header Card */}
       <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <img
-            src={currentVendor.logo}
-            alt={currentVendor.storeName}
-            className="w-16 h-16 rounded-2xl object-cover border border-slate-200 bg-slate-50 shadow-xs"
-          />
+          {currentVendor.logo ? (
+            <img
+              src={currentVendor.logo}
+              alt={currentVendor.storeName}
+              className="w-16 h-16 rounded-2xl object-cover border border-slate-200 bg-slate-50 shadow-xs"
+            />
+          ) : (
+            <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
+              <Store className="w-7 h-7" />
+            </div>
+          )}
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-extrabold text-slate-900">
@@ -506,7 +652,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
               type="button"
               onClick={onBackToStore}
               aria-label="Back to store"
-              className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 focus-visible:ring-offset-2"
+              className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 min-h-[44px]"
             >
               <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>Back to store</span>
@@ -515,7 +661,8 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           <button
             type="button"
             onClick={handleOpenAdd}
-            className="flex-1 md:flex-initial px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shadow-md shadow-orange-600/20 transition-all flex items-center justify-center gap-1.5 min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 focus-visible:ring-offset-2"
+            disabled={currentVendor.status !== 'approved'}
+            className="flex-1 md:flex-initial px-4 py-2.5 bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-md shadow-orange-600/20 transition-all flex items-center justify-center gap-1.5 min-h-[44px]"
           >
             <Plus className="w-4 h-4 shrink-0" />
             <span>Add New Product</span>
@@ -524,7 +671,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
             type="button"
             onClick={promptLogout}
             aria-label="Log out"
-            className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2"
+            className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 min-h-[44px]"
           >
             <LogOut className="w-4 h-4 shrink-0" />
             <span>Log out</span>
@@ -584,6 +731,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
       {/* Tabs Header */}
       <div className="flex border-b border-slate-200 gap-6 text-sm font-semibold">
         <button
+          type="button"
           onClick={() => setActiveTab('products')}
           className={`pb-3 transition-colors flex items-center gap-2 ${
             activeTab === 'products'
@@ -596,6 +744,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveTab('orders')}
           className={`pb-3 transition-colors flex items-center gap-2 ${
             activeTab === 'orders'
@@ -608,6 +757,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveTab('profile')}
           className={`pb-3 transition-colors flex items-center gap-2 ${
             activeTab === 'profile'
@@ -623,22 +773,40 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
       {/* TAB 1: Product Inventory Table */}
       {activeTab === 'products' && (
         <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xs">
-          <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between">
+          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="font-bold text-sm text-slate-900">Inventory Management</h3>
+              <h3 className="font-bold text-sm text-slate-900">Inventory Management (Database)</h3>
               <p className="text-xs text-slate-500">
-                Row-Level Scoped: You only see and manage products matching{' '}
-                <code className="text-orange-600 font-mono">vendor_id = '{currentVendor.id}'</code>
+                All products and photos are saved directly to Turso for your approved store.
               </p>
             </div>
-            <button
-              onClick={handleOpenAdd}
-              className="text-xs bg-slate-900 hover:bg-slate-800 text-white font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Item</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshVendorProducts()}
+                disabled={isVendorProductsLoading}
+                className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isVendorProductsLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenAdd}
+                disabled={currentVendor.status !== 'approved'}
+                className="text-xs bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Item</span>
+              </button>
+            </div>
           </div>
+
+          {vendorProductsError && (
+            <div className="p-4 bg-rose-50 border-b border-rose-200 text-xs text-rose-800">
+              {vendorProductsError}
+            </div>
+          )}
 
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -648,106 +816,140 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                   <th className="py-3 px-3">Category</th>
                   <th className="py-3 px-3">Price</th>
                   <th className="py-3 px-3">Stock</th>
-                  <th className="py-3 px-3">Compression</th>
+                  <th className="py-3 px-3">Photos</th>
                   <th className="py-3 px-3">Status</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-700">
-                {vendorProducts.length === 0 ? (
+                {isVendorProductsLoading ? (
                   <tr>
                     <td colSpan={7} className="text-center py-10 text-slate-400">
-                      No products in catalog yet. Click "Add New Product" to start selling.
+                      <Loader2 className="w-5 h-5 animate-spin inline-block mr-2" />
+                      Loading your product catalog...
+                    </td>
+                  </tr>
+                ) : vendorProducts.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="text-center py-10 text-slate-400">
+                      No products in catalog yet. Click &quot;Add New Product&quot; to start selling.
                     </td>
                   </tr>
                 ) : (
-                  vendorProducts.map((p) => (
-                    <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-3">
-                          <img
-                            src={p.image}
-                            alt=""
-                            className="w-10 h-10 rounded-lg object-cover bg-slate-100 border border-slate-200 flex-shrink-0"
-                          />
-                          <div className="min-w-0 max-w-xs">
-                            <span className="font-bold text-slate-900 block truncate">
-                              {p.title}
-                            </span>
-                            <span className="text-[10px] text-slate-400 font-mono">
-                              ID: {p.id}
-                            </span>
+                  vendorProducts.map((p) => {
+                    const photoCount = p.images?.length || (p.image ? 1 : 0);
+                    return (
+                      <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-3">
+                            {p.image ? (
+                              <img
+                                src={p.image}
+                                alt={p.title}
+                                className="w-10 h-10 rounded-lg object-cover bg-slate-100 border border-slate-200 flex-shrink-0"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 flex-shrink-0">
+                                <Package className="w-4 h-4" />
+                              </div>
+                            )}
+                            <div className="min-w-0 max-w-xs">
+                              <span className="font-bold text-slate-900 block truncate">
+                                {p.title}
+                              </span>
+                              <span className="text-[10px] text-slate-400 font-mono">
+                                ID: {p.id}
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <span className="bg-slate-100 px-2 py-0.5 rounded text-[11px] font-medium text-slate-700">
-                          {p.categoryName}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 font-bold text-slate-900">
-                        {formatPrice(p.price)}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`font-semibold ${
-                            p.stock <= 5 ? 'text-orange-600' : 'text-emerald-700'
-                          }`}
-                        >
-                          {p.stock} units
-                        </span>
-                      </td>
-                      <td className="py-3 px-3">
-                        {p.imageMetadata ? (
-                          <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                            {(p.imageMetadata.compressedSizeBytes / 1024).toFixed(0)}KB (Pillow)
+                        </td>
+                        <td className="py-3 px-3">
+                          <span className="bg-slate-100 px-2 py-0.5 rounded text-[11px] font-medium text-slate-700">
+                            {p.categoryName}
                           </span>
-                        ) : (
-                          <span className="text-slate-400 text-[10px]">Standard</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3">
-                        <button
-                          onClick={() => toggleProductActive(p.id)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 ${
-                            p.isActive
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-500'
-                          }`}
-                        >
-                          {p.isActive ? (
-                            <>
-                              <Eye className="w-3 h-3" /> Active
-                            </>
+                        </td>
+                        <td className="py-3 px-3 font-bold text-slate-900">
+                          {formatPrice(p.price)}
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`font-semibold ${
+                              p.stock <= 5 ? 'text-orange-600' : 'text-emerald-700'
+                            }`}
+                          >
+                            {p.stock} units
+                          </span>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span className="text-[10px] font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">
+                            {photoCount} {photoCount === 1 ? 'photo' : 'photos'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3">
+                          <button
+                            type="button"
+                            disabled={busyProductId === p.id}
+                            onClick={() => void handleToggleActive(p.id)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 ${
+                              p.isActive
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-100 text-slate-500'
+                            }`}
+                          >
+                            {p.isActive ? (
+                              <>
+                                <Eye className="w-3 h-3" /> Active
+                              </>
+                            ) : (
+                              <>
+                                <EyeOff className="w-3 h-3" /> Inactive
+                              </>
+                            )}
+                          </button>
+                        </td>
+                        <td className="py-3 px-4 text-right space-x-1">
+                          {confirmDeleteId === p.id ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busyProductId === p.id}
+                                onClick={() => void handleConfirmDelete(p.id)}
+                                className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1 bg-slate-200 text-slate-700 rounded text-[10px] font-bold"
+                              >
+                                Cancel
+                              </button>
+                            </span>
                           ) : (
                             <>
-                              <EyeOff className="w-3 h-3" /> Inactive
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEdit(p)}
+                                className="p-1.5 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition-colors"
+                                title="Edit Product"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(p.id)}
+                                className="p-1.5 text-slate-500 hover:text-rose-600 rounded-lg hover:bg-slate-100 transition-colors"
+                                title="Delete Product"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </>
                           )}
-                        </button>
-                      </td>
-                      <td className="py-3 px-4 text-right space-x-2">
-                        <button
-                          onClick={() => handleOpenEdit(p)}
-                          className="p-1.5 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition-colors"
-                          title="Edit Product"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (window.confirm(`Delete product "${p.title}"?`)) {
-                              deleteProduct(p.id);
-                            }
-                          }}
-                          className="p-1.5 text-slate-500 hover:text-rose-600 rounded-lg hover:bg-slate-100 transition-colors"
-                          title="Delete Product"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -761,8 +963,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
           <div>
             <h3 className="font-bold text-sm text-slate-900">Store Order Fulfillment</h3>
             <p className="text-xs text-slate-500">
-              Broken Access Control Prevention: You ONLY see order items assigned to your store. You
-              cannot view items that other merchants must fulfill in the same multi-vendor order.
+              You only see order items assigned to your store.
             </p>
           </div>
 
@@ -782,7 +983,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 {vendorOrderRecords.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="text-center py-10 text-slate-400">
-                      No orders placed for this vendor yet. Check back once customers purchase your products!
+                      No orders placed for this vendor yet.
                     </td>
                   </tr>
                 ) : (
@@ -793,11 +994,6 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                         <span className="text-[10px] text-slate-400">
                           {new Date(order.createdAt).toLocaleDateString()}
                         </span>
-                        {order.mpesaReceipt && (
-                          <span className="text-[9px] font-mono text-emerald-700 block mt-0.5">
-                            M-Pesa: {order.mpesaReceipt}
-                          </span>
-                        )}
                       </td>
                       <td className="py-3 px-3 align-top max-w-xs">
                         <span className="font-medium text-slate-800 block">
@@ -806,16 +1002,21 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                         <span className="text-[11px] text-slate-500 block truncate">
                           {order.shippingAddress}, {order.city}
                         </span>
-                        <span className="text-[10px] text-slate-400">{order.customerPhone}</span>
                       </td>
                       <td className="py-3 px-3 align-top space-y-1.5">
                         {items.map((item) => (
                           <div key={item.id} className="flex items-center gap-2">
-                            <img
-                              src={item.productImage}
-                              alt=""
-                              className="w-8 h-8 rounded object-cover flex-shrink-0"
-                            />
+                            {item.productImage ? (
+                              <img
+                                src={item.productImage}
+                                alt=""
+                                className="w-8 h-8 rounded object-cover flex-shrink-0"
+                              />
+                            ) : (
+                              <div className="w-8 h-8 rounded bg-slate-100 flex items-center justify-center text-slate-400 shrink-0">
+                                <Package className="w-4 h-4" />
+                              </div>
+                            )}
                             <div className="truncate">
                               <span className="font-semibold block truncate">
                                 {item.productTitle}
@@ -836,17 +1037,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                         {items.map((item) => (
                           <span
                             key={item.id}
-                            className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                              item.status === 'Delivered'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : item.status === 'Shipped'
-                                ? 'bg-blue-100 text-blue-800'
-                                : item.status === 'Processing'
-                                ? 'bg-purple-100 text-purple-800'
-                                : item.status === 'Cancelled'
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}
+                            className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800"
                           >
                             {item.status}
                           </span>
@@ -863,7 +1054,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                                 item.id,
                                 e.target.value as OrderStatus
                               );
-                              if (!res.success) alert(res.message);
+                              if (!res.success) notify(res.message, 'error');
                             }}
                             className="bg-slate-100 border border-slate-300 rounded px-2 py-1 text-[11px] font-medium outline-none focus:border-orange-500"
                           >
@@ -942,23 +1133,12 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 />
               </div>
             </div>
-
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">Logo URL</label>
-              <input
-                type="url"
-                required
-                value={profileForm.logo}
-                onChange={(e) => setProfileForm({ ...profileForm, logo: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-orange-500 outline-none font-mono text-[11px]"
-              />
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <button
               type="submit"
-              className="px-5 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-1.5 min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 focus-visible:ring-offset-2"
+              className="px-5 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-1.5 min-h-[44px]"
             >
               <Save className="w-4 h-4" />
               <span>Save Profile</span>
@@ -968,7 +1148,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
               type="button"
               onClick={promptLogout}
               aria-label="Log out"
-              className="px-4 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 min-h-[44px] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2"
+              className="px-4 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 min-h-[44px]"
             >
               <LogOut className="w-4 h-4 shrink-0" />
               <span>Log out</span>
@@ -980,25 +1160,37 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
       {/* Add / Edit Product Modal */}
       {isAddModalOpen && (
         <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl w-full max-w-xl p-6 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95">
+          <div className="bg-white rounded-3xl w-full max-w-xl p-6 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
               <h3 className="font-extrabold text-base text-slate-900">
                 {editingProduct ? 'Edit Product' : 'Add New Product to Catalog'}
               </h3>
               <button
+                type="button"
                 onClick={() => setIsAddModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700"
+                className="p-1 text-slate-400 hover:text-slate-700"
+                aria-label="Close modal"
               >
-                ✕
+                <X className="w-4 h-4" />
               </button>
             </div>
 
+            {formError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-semibold">
+                {formError}
+              </div>
+            )}
+
             <form onSubmit={handleSaveProduct} className="space-y-4 text-xs">
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Product Title *</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Product Title * (3–120 characters)
+                </label>
                 <input
                   type="text"
                   required
+                  minLength={3}
+                  maxLength={120}
                   value={productForm.title}
                   onChange={(e) => setProductForm({ ...productForm, title: e.target.value })}
                   placeholder="e.g. 50W Solar Panel with Battery Pack"
@@ -1029,6 +1221,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                   <input
                     type="number"
                     min={0}
+                    max={100000}
                     required
                     value={productForm.stock}
                     onChange={(e) =>
@@ -1061,9 +1254,10 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                   <input
                     type="number"
                     min={0}
+                    placeholder="Optional higher price"
                     value={productForm.originalPrice}
                     onChange={(e) =>
-                      setProductForm({ ...productForm, originalPrice: Number(e.target.value) })
+                      setProductForm({ ...productForm, originalPrice: e.target.value })
                     }
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-orange-500 outline-none"
                   />
@@ -1072,13 +1266,12 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="font-semibold text-slate-700">Description *</label>
+                  <label className="font-semibold text-slate-700">Description * (max 2000 chars)</label>
                   <button
                     type="button"
                     onClick={handleGenerateAiCopy}
                     disabled={isGeneratingAiCopy || !productForm.title.trim()}
                     className="text-[11px] font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 px-2.5 py-1 rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-40"
-                    title="Generate professional e-commerce description with Gemini AI"
                   >
                     {isGeneratingAiCopy ? (
                       <>
@@ -1088,7 +1281,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                     ) : (
                       <>
                         <Sparkles className="w-3 h-3 text-amber-500" />
-                        <span>AI Auto-Write Description</span>
+                        <span>AI Auto-Write</span>
                       </>
                     )}
                   </button>
@@ -1096,6 +1289,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 <textarea
                   rows={3}
                   required
+                  maxLength={2000}
                   value={productForm.description}
                   onChange={(e) => setProductForm({ ...productForm, description: e.target.value })}
                   placeholder="Detail the specifications, materials, warranty, or origin..."
@@ -1103,43 +1297,98 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 />
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Product Image URL *</label>
-                <input
-                  type="url"
-                  required
-                  value={productForm.image}
-                  onChange={(e) => setProductForm({ ...productForm, image: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-orange-500 outline-none font-mono text-[11px]"
-                />
-              </div>
-
-              {/* Automatic Image Optimization Box */}
-              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-1.5">
-                <div className="font-bold text-slate-800 flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <Upload className="w-3.5 h-3.5 text-orange-600" />
-                    High-Resolution Image Processing:
-                  </span>
-                  <span className="font-mono text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded text-[10px]">
-                    Auto 800x800 @ 80% WebP
-                  </span>
+              {/* Multi-Photo Real File Upload (1 to 4 JPEG/PNG/WebP photos, auto-compressed <= 400KB) */}
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="font-bold text-slate-800 block">
+                      Product Photos * ({photoSlots.length}/4)
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      Upload 1 to 4 real JPEG, PNG, or WebP files. Auto-resized under 1000px &amp; 400 KB.
+                    </span>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer transition-colors shrink-0">
+                    {isProcessingPhotos ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isProcessingPhotos ? 'Compressing...' : 'Choose Photos'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      disabled={isProcessingPhotos || photoSlots.length >= 4}
+                      onChange={handlePhotoFilesSelected}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
-                <p className="text-[10px] text-slate-500 leading-tight">
-                  High-resolution product photos are automatically compressed and formatted for ultra-fast customer page loads across mobile networks.
-                </p>
+
+                {photoError && (
+                  <p className="text-[11px] font-semibold text-rose-700 bg-rose-50 px-2.5 py-1.5 rounded-lg border border-rose-200">
+                    {photoError}
+                  </p>
+                )}
+
+                {photoSlots.length > 0 && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {photoSlots.map((slot, idx) => (
+                      <div
+                        key={slot.key}
+                        className="relative rounded-xl overflow-hidden border border-slate-200 bg-white aspect-square group"
+                      >
+                        <img
+                          src={slot.previewUrl}
+                          alt={`Upload preview ${idx + 1}`}
+                          className="w-full h-full object-cover"
+                        />
+                        {idx === 0 && (
+                          <span className="absolute bottom-1.5 left-1.5 bg-orange-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
+                            Primary
+                          </span>
+                        )}
+                        {slot.sizeBytes && (
+                          <span className="absolute top-1.5 left-1.5 bg-slate-900/75 text-white text-[9px] font-mono px-1.5 py-0.5 rounded">
+                            {Math.round(slot.sizeBytes / 1024)}KB
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePhotoSlot(slot.key)}
+                          aria-label={`Remove photo ${idx + 1}`}
+                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              <div className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="isActiveToggle"
-                  checked={productForm.isActive}
-                  onChange={(e) => setProductForm({ ...productForm, isActive: e.target.checked })}
-                  className="rounded text-orange-600 focus:ring-orange-500"
-                />
-                <label htmlFor="isActiveToggle" className="font-semibold text-slate-700 cursor-pointer">
-                  Make product immediately active and visible in catalog
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={productForm.isActive}
+                    onChange={(e) => setProductForm({ ...productForm, isActive: e.target.checked })}
+                    className="rounded text-orange-600 focus:ring-orange-500"
+                  />
+                  <span>Active and visible in storefront</span>
+                </label>
+
+                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={productForm.isFeatured}
+                    onChange={(e) =>
+                      setProductForm({ ...productForm, isFeatured: e.target.checked })
+                    }
+                    className="rounded text-orange-600 focus:ring-orange-500"
+                  />
+                  <span>Mark as Featured</span>
                 </label>
               </div>
 
@@ -1153,9 +1402,17 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({ onBackToStore 
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl font-bold shadow-md"
+                  disabled={isSavingProduct || isProcessingPhotos}
+                  className="px-5 py-2 bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white rounded-xl font-bold shadow-md flex items-center gap-1.5"
                 >
-                  {editingProduct ? 'Save Changes' : 'Add to Inventory'}
+                  {isSavingProduct && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {isSavingProduct
+                      ? 'Saving...'
+                      : editingProduct
+                      ? 'Save Changes'
+                      : 'Add to Inventory'}
+                  </span>
                 </button>
               </div>
             </form>

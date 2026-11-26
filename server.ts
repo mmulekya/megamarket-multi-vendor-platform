@@ -10,7 +10,8 @@ import helmet from 'helmet';
 import { seedDatabase } from './server/db/index.ts';
 
 // Middlewares
-import { authenticateSession } from './server/middleware/auth.ts';
+import { authenticateSession, sessionSecretProblem } from './server/middleware/auth.ts';
+import { dbConfigProblem } from './server/db/database.ts';
 import { generalApiRateLimiter } from './server/middleware/rateLimiter.ts';
 
 // Modular Route Handlers
@@ -23,6 +24,7 @@ import { contactRouter } from './server/routes/contact.ts';
 import { securityRouter } from './server/routes/security.ts';
 import { reportsRouter } from './server/routes/reports.ts';
 import { ratesRouter } from './server/routes/rates.ts';
+import { categoriesRouter, productsRouter } from './server/routes/products.ts';
 
 dotenv.config();
 
@@ -30,19 +32,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// In production, refuse to start if SESSION_SECRET is missing or shorter than 32 characters (no fallback secret)
-if (isProduction) {
-  const secret = process.env.SESSION_SECRET;
-  if (!secret || secret.trim().length < 32) {
-    console.error('Configuration Error: Missing required environment variable: SESSION_SECRET must be at least 32 characters in production.');
-    process.exit(1);
-  }
-}
+// Startup state. The server starts listening immediately (so Cloud Run sees a healthy container),
+// then prepares the database in the background. While not "ready", /api answers 503.
+let appState: 'starting' | 'ready' | 'error' = 'starting';
 
-// 1. Trust proxy for Cloud Run and real client IP resolution
+// 1. Trust proxy for accurate IP rate-limiting behind reverse proxies (Cloud Run)
 app.set('trust proxy', 1);
 
 // 2. Disable X-Powered-By header
@@ -69,9 +66,11 @@ app.use(
     xFrameOptions: false,
     xContentTypeOptions: true,
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
-    hsts: isProduction
-      ? { maxAge: 31536000, includeSubDomains: true, preload: true }
-      : false,
+    hsts: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: true,
+    },
     xPoweredBy: false,
   })
 );
@@ -96,7 +95,8 @@ if (isProduction) app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// 5. Body Parsing with strict size limits (100kb)
+// 5. Body Parsing with strict size limits (3mb for vendor image uploads, 100kb everywhere else)
+app.use('/api/vendor/products', express.json({ limit: '3mb' }));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(cookieParser());
@@ -155,6 +155,21 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// 6b. Readiness gate: no API request touches the database until startup finished successfully
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/health') {
+    return res.status(appState === 'error' ? 503 : 200).json({ status: appState });
+  }
+  if (appState !== 'ready') {
+    return res.status(503).json({
+      error: appState === 'starting'
+        ? 'The server is starting up. Please try again in a moment.'
+        : 'The server is not configured correctly. Please try again later.',
+    });
+  }
+  next();
+});
+
 // 7. General API Rate Limiting (300 requests per 15 minutes per IP)
 app.use('/api', generalApiRateLimiter);
 
@@ -172,6 +187,8 @@ app.use('/api/reports', reportsRouter);
 app.use('/api/security', securityRouter);
 app.use('/api/system', securityRouter);
 app.use('/api/rates', ratesRouter);
+app.use('/api/categories', categoriesRouter);
+app.use('/api/products', productsRouter);
 
 // 10. Frontend Serving: In production serve ONLY the dist folder with real 404 handling
 if (!isProduction) {
@@ -198,22 +215,43 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-async function startServer() {
-  try {
-    // Initialize Database & Seed initial accounts (Admin, Demo Vendor, Demo Customer)
-    await seedDatabase();
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    // Start listening on port 3000
-    app.listen(PORT, () => {
-      console.log(`MegaMarket Server running on port ${PORT} (mode: ${isProduction ? 'production' : 'development'})`);
-      console.log('Hosted Turso database connected; security hardening active.');
-    });
-  } catch (error) {
-    console.error('Failed to start server. Could not connect to or set up the Turso database.');
-    console.error('Check that TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are correctly configured.');
-    console.error('Details:', error instanceof Error ? error.message : 'Database initialization failure');
-    process.exit(1);
+// Prepares the database (tables + seed accounts) after the server is already listening
+async function initializeInBackground(): Promise<void> {
+  const problems: string[] = [];
+  if (isProduction && sessionSecretProblem) problems.push('SESSION_SECRET must be at least 32 characters');
+  if (dbConfigProblem) problems.push(dbConfigProblem);
+  if (problems.length > 0) {
+    appState = 'error';
+    console.error(`Startup blocked by configuration: ${problems.join('; ')}. The API stays disabled (503) until this is fixed in Secrets and the app is restarted.`);
+    return;
   }
+
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await seedDatabase(); // creates tables if missing, then ensures admin, demo vendor and demo customer
+      appState = 'ready';
+      console.log('Hosted Turso database connected; security hardening active.');
+      return;
+    } catch (error) {
+      console.error(`Database setup failed (attempt ${attempt} of ${maxAttempts}):`, error instanceof Error ? error.message : 'unknown error');
+      if (attempt < maxAttempts) await sleep(attempt * 3000);
+    }
+  }
+  appState = 'error';
+  console.error('Could not connect to or set up the Turso database. Check that TURSO_DATABASE_URL starts with libsql:// and that TURSO_AUTH_TOKEN is complete and not expired. The API stays disabled (503).');
+}
+
+function startServer(): void {
+  // Listen FIRST so the platform's health check passes, then prepare the database
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `MegaMarket Server running on port ${PORT} (mode: ${isProduction ? 'production' : 'development'})`
+    );
+    void initializeInBackground();
+  });
 }
 
 startServer();

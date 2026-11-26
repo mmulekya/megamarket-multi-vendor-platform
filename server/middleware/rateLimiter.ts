@@ -36,10 +36,17 @@ export function checkRateLimit(
 }
 
 /**
- * Helper to get clean real client IP using Express req.ip (trust proxy)
+ * Helper to get clean real client IP
  */
 function getClientIp(req: Request): string {
-  return req.ip || (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown-ip';
+  return (
+    req.ip ||
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : null) ||
+    req.socket.remoteAddress ||
+    'unknown-ip'
+  );
 }
 
 /**

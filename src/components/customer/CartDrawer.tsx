@@ -9,6 +9,7 @@ import {
   ArrowRight,
   ShieldCheck,
   Store,
+  Package,
 } from 'lucide-react';
 
 interface CartDrawerProps {
@@ -94,11 +95,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({ isOpen, onClose, onCheck
                   key={item.productId}
                   className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex gap-3 relative group"
                 >
-                  <img
-                    src={item.product.image}
-                    alt={item.product.title}
-                    className="w-18 h-18 rounded-xl object-cover border border-slate-200 bg-white flex-shrink-0"
-                  />
+                  {item.product.image ? (
+                    <img
+                      src={item.product.image}
+                      alt={item.product.title}
+                      className="w-18 h-18 rounded-xl object-cover border border-slate-200 bg-white flex-shrink-0"
+                    />
+                  ) : (
+                    <div className="w-18 h-18 rounded-xl border border-slate-200 bg-slate-100 text-slate-400 flex items-center justify-center flex-shrink-0">
+                      <Package className="w-7 h-7" />
+                    </div>
+                  )}
                   <div className="flex-1 min-w-0 flex flex-col justify-between">
                     <div>
                       <div className="flex items-center justify-between gap-1">

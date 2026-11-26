@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
+import { dbHelpers } from '../db/database.ts';
 
 export const ordersRouter = Router();
 
-// Server-authoritative catalog prices and stock levels
+// Fallback catalog prices for legacy test items if not yet in DB
 const SERVER_CATALOG: Record<string, { title: string; price: number; stock: number }> = {
   prod_phone_1: { title: 'Samsung Galaxy A55 5G (256GB/8GB)', price: 125000, stock: 18 },
   prod_laptop_1: { title: 'HP Pavilion 15 (Core i7, 16GB, 512GB SSD)', price: 89000, stock: 7 },
@@ -17,82 +18,103 @@ const SERVER_CATALOG: Record<string, { title: string; price: number; stock: numb
 /**
  * RULE 1 & 9: Calculate every price on the server
  * Endpoint: POST /api/orders/calculate-quote
- * The server recalculates line totals, delivery fee, and VAT from scratch.
- * All client-sent prices, totals, or discounts are strictly ignored and discarded.
+ * Looks up authoritative product price and stock from the database first.
  */
-ordersRouter.post('/calculate-quote', (req: Request, res: Response) => {
-  const { items, city } = req.body;
+ordersRouter.post('/calculate-quote', async (req: Request, res: Response) => {
+  try {
+    const { items, city } = req.body;
 
-  if (!items || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Order items are required to calculate price quote.' });
-  }
-
-  let serverSubtotal = 0;
-  let priceTamperingDetected = false;
-
-  const verifiedItems = items.map((item: any, idx: number) => {
-    const qty = Math.max(1, Math.min(100, parseInt(item.quantity, 10) || 1));
-    const prodId = item.productId || item.id || `item-${idx}`;
-
-    // Look up authoritative catalog price and stock
-    const catalogEntry = SERVER_CATALOG[prodId];
-    const serverPrice = catalogEntry ? catalogEntry.price : Math.max(1, Number(item.serverCatalogPrice ?? item.price ?? 1000));
-    const serverStock = catalogEntry ? catalogEntry.stock : 50;
-
-    // Detect if client attempted to tamper with unit price
-    if (item.clientPrice !== undefined && Number(item.clientPrice) !== serverPrice) {
-      priceTamperingDetected = true;
-    }
-    if (item.price !== undefined && Number(item.price) !== serverPrice) {
-      priceTamperingDetected = true;
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Order items are required to calculate price quote.' });
     }
 
-    const availableQty = Math.min(qty, serverStock);
-    const lineTotal = serverPrice * availableQty;
-    serverSubtotal += lineTotal;
+    let serverSubtotal = 0;
+    let priceTamperingDetected = false;
 
-    return {
-      itemId: prodId,
-      productId: prodId,
-      title: catalogEntry ? catalogEntry.title : String(item.title || 'Marketplace Item').slice(0, 100),
-      authoritativeUnitPrice: serverPrice,
-      quantity: availableQty,
-      stockAvailable: serverStock,
-      lineTotal,
-    };
-  });
+    const verifiedItems = await Promise.all(
+      items.map(async (item: any, idx: number) => {
+        const qty = Math.max(1, Math.min(100, parseInt(item.quantity, 10) || 1));
+        const prodId = String(item.productId || item.id || `item-${idx}`);
 
-  const isNairobi = typeof city === 'string' && /nairobi/i.test(city);
-  const shippingFee = isNairobi ? (serverSubtotal > 5000 ? 0 : 250) : 450;
-  const marketplaceVat = Math.round(serverSubtotal * 0.16); // 16% VAT standard
-  const authoritativeTotal = serverSubtotal + shippingFee;
+        const dbProd = await dbHelpers.findProductByIdForQuote(prodId);
+        const catalogEntry = SERVER_CATALOG[prodId];
 
-  // Ignore any clientSuppliedTotal; check if client claimed different total
-  if (req.body.clientSuppliedTotal !== undefined && Math.abs(Number(req.body.clientSuppliedTotal) - authoritativeTotal) > 1) {
-    priceTamperingDetected = true;
-  }
+        const serverPrice = dbProd
+          ? Number(dbProd.price_kes)
+          : catalogEntry
+          ? catalogEntry.price
+          : Math.max(1, Number(item.serverCatalogPrice ?? item.price ?? 1000));
+        const serverStock = dbProd
+          ? Number(dbProd.stock)
+          : catalogEntry
+          ? catalogEntry.stock
+          : 50;
+        const resolvedTitle = dbProd
+          ? dbProd.title
+          : catalogEntry
+          ? catalogEntry.title
+          : String(item.title || 'Marketplace Item').slice(0, 100);
 
-  const quoteId = `QUOTE-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const quoteToken = Buffer.from(
-    JSON.stringify({
+        if (item.clientPrice !== undefined && Number(item.clientPrice) !== serverPrice) {
+          priceTamperingDetected = true;
+        }
+        if (item.price !== undefined && Number(item.price) !== serverPrice) {
+          priceTamperingDetected = true;
+        }
+
+        const availableQty = Math.min(qty, serverStock);
+        const lineTotal = serverPrice * availableQty;
+        serverSubtotal += lineTotal;
+
+        return {
+          itemId: prodId,
+          productId: prodId,
+          title: resolvedTitle,
+          authoritativeUnitPrice: serverPrice,
+          quantity: availableQty,
+          stockAvailable: serverStock,
+          lineTotal,
+        };
+      })
+    );
+
+    const isNairobi = typeof city === 'string' && /nairobi/i.test(city);
+    const shippingFee = isNairobi ? (serverSubtotal > 5000 ? 0 : 250) : 450;
+    const marketplaceVat = Math.round(serverSubtotal * 0.16);
+    const authoritativeTotal = serverSubtotal + shippingFee;
+
+    if (
+      req.body.clientSuppliedTotal !== undefined &&
+      Math.abs(Number(req.body.clientSuppliedTotal) - authoritativeTotal) > 1
+    ) {
+      priceTamperingDetected = true;
+    }
+
+    const quoteId = `QUOTE-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const quoteToken = Buffer.from(
+      JSON.stringify({
+        quoteId,
+        authoritativeTotal,
+        timestamp: Date.now(),
+        salt: 'megamarket_salt_sec_2026',
+      })
+    ).toString('base64');
+
+    return res.json({
       quoteId,
-      authoritativeTotal,
-      timestamp: Date.now(),
-      salt: 'megamarket_salt_sec_2026',
-    })
-  ).toString('base64');
-
-  return res.json({
-    quoteId,
-    quoteToken,
-    subtotal: serverSubtotal,
-    shippingFee,
-    vat: marketplaceVat,
-    totalAmount: authoritativeTotal,
-    items: verifiedItems,
-    priceTamperingDetected,
-    serverCalculated: true,
-    currency: 'KES',
-    expiresInSeconds: 900,
-  });
+      quoteToken,
+      subtotal: serverSubtotal,
+      shippingFee,
+      vat: marketplaceVat,
+      totalAmount: authoritativeTotal,
+      items: verifiedItems,
+      priceTamperingDetected,
+      serverCalculated: true,
+      currency: 'KES',
+      expiresInSeconds: 900,
+    });
+  } catch (error: any) {
+    console.error('Error calculating server quote:', error?.message || 'DB error');
+    return res.status(500).json({ error: 'Failed to calculate quote.' });
+  }
 });

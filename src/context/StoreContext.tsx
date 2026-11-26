@@ -16,8 +16,6 @@ import {
   SEED_CATEGORIES,
   SEED_ORDERS,
   SEED_PRODUCTS,
-  SEED_USERS,
-  SEED_VENDORS,
 } from '../data/seedData';
 import {
   isSuperAdmin,
@@ -29,6 +27,36 @@ import {
   verifyOwnership,
 } from '../security/rlsPolicies';
 import { RatesApiResponse, formatCurrencyPrice } from '../utils/currency';
+
+export interface PublicProductsQuery {
+  q?: string;
+  category?: string | null;
+  vendorId?: string | null;
+  minPrice?: number;
+  maxPrice?: number;
+  sort?: 'newest' | 'price_asc' | 'price_desc';
+  featured?: boolean;
+  flash?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface VendorProductImagePayload {
+  existingPosition?: number;
+  dataUrl?: string;
+}
+
+export interface VendorProductInput {
+  title: string;
+  categoryId: string;
+  description: string;
+  price: number;
+  originalPrice?: number | null;
+  stock: number;
+  isActive: boolean;
+  isFeatured?: boolean;
+  images: Array<string | VendorProductImagePayload>;
+}
 
 export interface BackendSecurityProfile {
   level: 'low_unlinked';
@@ -42,6 +70,15 @@ export interface BackendSecurityProfile {
 export const isRootAdmin = (user?: User | null): boolean => {
   return isSuperAdmin(user);
 };
+
+export interface AuthActionResult {
+  success: boolean;
+  message: string;
+  needsVerification?: boolean;
+  email?: string;
+  role?: 'customer' | 'vendor';
+  maskedEmail?: string;
+}
 
 interface StoreContextType {
   // Auth & Roles
@@ -59,9 +96,11 @@ interface StoreContextType {
   dismissToast: () => void;
   registerOnLogout: (cb: () => void) => () => void;
   backendSecurityProfile: BackendSecurityProfile;
-  switchUser: (userId: string) => void;
-  loginWithEmail: (email: string, password?: string) => Promise<{ success: boolean; message: string }>;
-  deleteUser: (userId: string) => { success: boolean; message: string };
+  loginWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
+  deleteUser: (userId: string) => Promise<{ success: boolean; message: string }>;
+  loadAdminData: (overrideUser?: User | null) => Promise<{ success: boolean; message?: string }>;
+  isAdminDataLoading: boolean;
+  adminDataError: string | null;
   registerUser: (userData: {
     email: string;
     fullName: string;
@@ -72,7 +111,10 @@ interface StoreContextType {
     storeDescription?: string;
     city?: string;
     acceptedTerms: boolean;
-  }) => Promise<{ success: boolean; message: string }>;
+    website?: string;
+  }) => Promise<AuthActionResult>;
+  verifyEmail: (email: string, code: string) => Promise<{ success: boolean; message: string }>;
+  resendCode: (email: string) => Promise<{ success: boolean; message: string }>;
 
   // 6-Point Security Architecture APIs
   calculateServerQuote: (items: CartItem[], city?: string, clientSuppliedTotal?: number) => Promise<{
@@ -111,21 +153,31 @@ interface StoreContextType {
     city: string;
     logo?: string;
   }) => { success: boolean; message: string };
-  adminSetVendorStatus: (vendorId: string, status: VendorStatus) => { success: boolean; message: string };
-  deleteVendor: (vendorId: string) => { success: boolean; message: string };
+  adminSetVendorStatus: (vendorId: string, status: VendorStatus) => Promise<{ success: boolean; message: string }>;
+  deleteVendor: (vendorId: string) => Promise<{ success: boolean; message: string }>;
 
   // Categories
   categories: Category[];
   addCategory: (category: Omit<Category, 'id'>) => void;
   deleteCategory: (categoryId: string) => void;
+  refreshCategories: () => Promise<void>;
 
-  // Products
+  // Products (Database-backed)
   products: Product[];
   publicProducts: Product[];
-  addProduct: (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt' | 'vendorId' | 'vendorName' | 'rating' | 'reviewCount'>) => { success: boolean; message: string };
-  updateProduct: (productId: string, updates: Partial<Product>) => { success: boolean; message: string };
-  deleteProduct: (productId: string) => { success: boolean; message: string };
-  toggleProductActive: (productId: string) => void;
+  totalProducts: number;
+  hasMoreProducts: boolean;
+  isProductsLoading: boolean;
+  productsError: string | null;
+  loadPublicProducts: (params?: PublicProductsQuery, append?: boolean) => Promise<void>;
+  vendorProducts: Product[];
+  isVendorProductsLoading: boolean;
+  vendorProductsError: string | null;
+  refreshVendorProducts: () => Promise<void>;
+  addProduct: (product: VendorProductInput) => Promise<{ success: boolean; message: string }>;
+  updateProduct: (productId: string, updates: VendorProductInput) => Promise<{ success: boolean; message: string }>;
+  deleteProduct: (productId: string) => Promise<{ success: boolean; message: string }>;
+  toggleProductActive: (productId: string) => Promise<{ success: boolean; message: string }>;
   getProductById: (id: string) => Product | undefined;
 
   // Session Cart
@@ -173,21 +225,57 @@ const STORAGE_KEYS = {
   CART: 'megamarket_cart_v5',
 };
 
+async function parseApiJson(res: Response): Promise<Record<string, any>> {
+  const text = await res.text();
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      return parsed;
+    }
+    return {
+      error: `The server is not responding (status ${res.status}). Please try again in a minute.`,
+    };
+  } catch {
+    return {
+      error: `The server is not responding (status ${res.status}). Please try again in a minute.`,
+    };
+  }
+}
+
 const StoreContext = createContext<StoreContextType | undefined>(undefined);
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Local state initialized with seed data (not stored in localStorage)
-  const [users, setUsers] = useState<User[]>(SEED_USERS);
+  // Users and vendors start empty and are loaded from the Turso database for admins
+  const [users, setUsers] = useState<User[]>([]);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [vendors, setVendors] = useState<Vendor[]>(SEED_VENDORS);
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [sessionVendor, setSessionVendor] = useState<Vendor | null>(null);
+  const [isAdminDataLoading, setIsAdminDataLoading] = useState<boolean>(false);
+  const [adminDataError, setAdminDataError] = useState<string | null>(null);
   const [categories, setCategories] = useState<Category[]>(SEED_CATEGORIES);
   const [products, setProducts] = useState<Product[]>(SEED_PRODUCTS);
+  const [totalProducts, setTotalProducts] = useState<number>(0);
+  const [hasMoreProducts, setHasMoreProducts] = useState<boolean>(false);
+  const [isProductsLoading, setIsProductsLoading] = useState<boolean>(true);
+  const [productsError, setProductsError] = useState<string | null>(null);
+  const lastProductQueryRef = useRef<PublicProductsQuery>({ page: 1, pageSize: 24 });
+
+  const [vendorProducts, setVendorProducts] = useState<Product[]>([]);
+  const [isVendorProductsLoading, setIsVendorProductsLoading] = useState<boolean>(false);
+  const [vendorProductsError, setVendorProductsError] = useState<string | null>(null);
+
   const [orders, setOrders] = useState<Order[]>(SEED_ORDERS);
 
-  // Cart: Strictly the ONLY state stored in localStorage per requirements
+  // Cart: Strictly the ONLY cart state stored in localStorage per requirements
   const [cart, setCart] = useState<CartItem[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.CART);
-    return saved ? JSON.parse(saved) : [];
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.CART);
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   });
 
   // Currency: Default to KES, saved and restored from localStorage (key "mm_currency")
@@ -211,14 +299,99 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const refreshCategories = async () => {
+    try {
+      const res = await fetch('/api/categories');
+      const data = await parseApiJson(res);
+      if (res.ok && Array.isArray(data.categories)) {
+        setCategories(data.categories);
+      }
+    } catch (err) {
+      console.warn('Could not load categories:', err);
+    }
+  };
+
+  const loadPublicProducts = async (params?: PublicProductsQuery, append = false) => {
+    const query = params ? { ...params } : { ...lastProductQueryRef.current };
+    if (!append) {
+      lastProductQueryRef.current = query;
+    }
+
+    const search = new URLSearchParams();
+    if (query.q && query.q.trim()) search.set('q', query.q.trim());
+    if (query.category) search.set('category', query.category);
+    if (query.vendorId) search.set('vendorId', query.vendorId);
+    if (typeof query.minPrice === 'number' && query.minPrice > 0) search.set('minPrice', String(query.minPrice));
+    if (typeof query.maxPrice === 'number' && query.maxPrice > 0) search.set('maxPrice', String(query.maxPrice));
+    if (query.sort) search.set('sort', query.sort);
+    if (query.featured) search.set('featured', '1');
+    if (query.flash) search.set('flash', '1');
+    search.set('page', String(query.page || 1));
+    search.set('pageSize', String(query.pageSize || 24));
+
+    if (!append) setIsProductsLoading(true);
+    setProductsError(null);
+
+    try {
+      const res = await fetch(`/api/products?${search.toString()}`);
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load products (status ${res.status}).`);
+      }
+
+      const fetched: Product[] = Array.isArray(data.products) ? data.products : [];
+      setProducts((prev) => {
+        if (!append) return fetched;
+        const existingIds = new Set(prev.map((p) => p.id));
+        const merged = [...prev];
+        for (const item of fetched) {
+          if (!existingIds.has(item.id)) merged.push(item);
+        }
+        return merged;
+      });
+      setTotalProducts(Number(data.total || fetched.length));
+      setHasMoreProducts(Boolean(data.hasMore));
+    } catch (err: any) {
+      setProductsError(err?.message || 'Could not load marketplace products. Please try again.');
+    } finally {
+      setIsProductsLoading(false);
+    }
+  };
+
+  const refreshVendorProducts = async () => {
+    setIsVendorProductsLoading(true);
+    setVendorProductsError(null);
+    try {
+      const res = await fetch('/api/vendor/products', { credentials: 'include' });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        setVendorProductsError(data.error || 'Could not load your vendor catalog.');
+        setVendorProducts([]);
+        return;
+      }
+      setVendorProducts(Array.isArray(data.products) ? data.products : []);
+    } catch {
+      setVendorProductsError('Could not reach the server to load your catalog.');
+    } finally {
+      setIsVendorProductsLoading(false);
+    }
+  };
+
+  // Fetch public categories, products, and live exchange rates on mount (accessible to guests)
+  useEffect(() => {
+    void refreshCategories();
+    void loadPublicProducts({ page: 1, pageSize: 24 }, false);
+  }, []);
+
   // Fetch live exchange rates on mount
   useEffect(() => {
     let active = true;
     setRatesLoading(true);
     fetch('/api/rates')
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
+      .then(async (res) => {
+        const data = await parseApiJson(res);
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return data as RatesApiResponse;
       })
       .then((data: RatesApiResponse) => {
         if (active && data?.rates) {
@@ -239,23 +412,110 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Sync ONLY cart to localStorage
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.CART, JSON.stringify(cart));
+    try {
+      localStorage.setItem(STORAGE_KEYS.CART, JSON.stringify(cart));
+    } catch {
+      // ignore storage errors
+    }
   }, [cart]);
 
   // Clean up legacy localStorage keys if present
   useEffect(() => {
-    localStorage.removeItem('megamarket_users_v5');
-    localStorage.removeItem('megamarket_current_user_id_v5');
-    localStorage.removeItem('megamarket_logged_in_v5');
-    localStorage.removeItem('megamarket_vendors_v5');
-    localStorage.removeItem('megamarket_categories_v5');
-    localStorage.removeItem('megamarket_products_v5');
-    localStorage.removeItem('megamarket_orders_v5');
+    try {
+      localStorage.removeItem('megamarket_users_v5');
+      localStorage.removeItem('megamarket_current_user_id_v5');
+      localStorage.removeItem('megamarket_logged_in_v5');
+      localStorage.removeItem('megamarket_vendors_v5');
+      localStorage.removeItem('megamarket_categories_v5');
+      localStorage.removeItem('megamarket_products_v5');
+      localStorage.removeItem('megamarket_orders_v5');
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   const [sessionUser, setSessionUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
+
+  // Load real users and vendors from Turso database (strictly admin-only)
+  const loadAdminData = async (overrideUser?: User | null): Promise<{ success: boolean; message?: string }> => {
+    const targetUser = overrideUser !== undefined ? overrideUser : currentUser;
+    if (!targetUser || targetUser.role !== 'admin' || !isRootAdmin(targetUser)) {
+      return { success: false, message: 'Administrator authorization required.' };
+    }
+
+    setIsAdminDataLoading(true);
+    setAdminDataError(null);
+
+    try {
+      const [usersRes, vendorsRes] = await Promise.all([
+        fetch('/api/admin/users', { credentials: 'include' }),
+        fetch('/api/admin/vendors', { credentials: 'include' }),
+      ]);
+
+      const [usersData, vendorsData] = await Promise.all([
+        parseApiJson(usersRes),
+        parseApiJson(vendorsRes),
+      ]);
+
+      if (!usersRes.ok || !vendorsRes.ok) {
+        const errMsg =
+          usersData.error ||
+          vendorsData.error ||
+          'Failed to load directory records from the database.';
+        setAdminDataError(errMsg);
+        return { success: false, message: errMsg };
+      }
+
+      const rawUsers = Array.isArray(usersData.users) ? usersData.users : [];
+      const mappedUsers: User[] = rawUsers.map((row: any) => ({
+        id: String(row.id),
+        email: String(row.email || ''),
+        fullName: String(row.name || ''),
+        phoneNumber: typeof row.phone === 'string' ? row.phone : '',
+        role: row.role,
+        vendorId: row.vendorId ? String(row.vendorId) : undefined,
+        shopName: row.shopName ? String(row.shopName) : undefined,
+        vendorStatus: row.vendorStatus || undefined,
+        emailVerified: Number(row.email_verified) === 1,
+        createdAt: String(row.created_at || new Date().toISOString()),
+      }));
+
+      const rawVendors = Array.isArray(vendorsData.vendors) ? vendorsData.vendors : [];
+      const mappedVendors: Vendor[] = rawVendors.map((row: any) => ({
+        id: String(row.id),
+        userId: String(row.user_id),
+        storeName: String(row.shop_name || ''),
+        slug: String(row.shop_name || row.id).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        description: row.description ? String(row.description) : '',
+        logo: row.logo ? String(row.logo) : '',
+        phone:
+          typeof row.owner_phone === 'string' && row.owner_phone.trim()
+            ? row.owner_phone
+            : row.owner_email
+            ? String(row.owner_email)
+            : '',
+        city: 'Kenya',
+        status: row.status,
+        createdAt: String(row.created_at || new Date().toISOString()),
+        rating: 5.0,
+        totalSales: 0,
+        ownerName: row.owner_name ? String(row.owner_name) : undefined,
+        ownerEmail: row.owner_email ? String(row.owner_email) : undefined,
+      }));
+
+      setUsers(mappedUsers);
+      setVendors(mappedVendors);
+      return { success: true };
+    } catch {
+      const errMsg = 'Could not reach the server while loading database records. Please try again.';
+      setAdminDataError(errMsg);
+      return { success: false, message: errMsg };
+    } finally {
+      setIsAdminDataLoading(false);
+    }
+  };
 
   // Sync authenticated session with server on initial mount
   useEffect(() => {
@@ -266,15 +526,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           credentials: 'include',
         });
         if (res.ok) {
-          const data = await res.json();
+          const data = await parseApiJson(res);
           if (isMounted) {
-            if (data.authenticated && data.user) {
+            if (data.authenticated && data.user && data.user.id) {
               const u = data.user;
               const mappedUser: User = {
                 id: u.id,
                 email: u.email,
                 fullName: u.name,
-                phoneNumber: '+254 700 000 000',
+                phoneNumber: typeof u.phone === 'string' ? u.phone : '',
                 role: u.role,
                 vendorId: u.vendorId,
                 createdAt: new Date().toISOString(),
@@ -282,34 +542,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               setSessionUser(mappedUser);
               setIsLoggedIn(true);
 
-              // If vendor details returned, ensure vendor exists in state
               if (u.vendorId && (u.role === 'vendor' || u.role === 'admin')) {
-                setVendors((prev) => {
-                  const exists = prev.find((v) => v.id === u.vendorId);
-                  if (!exists) {
-                    const newV: Vendor = {
-                      id: u.vendorId,
-                      userId: u.id,
-                      storeName: `${u.name}'s Shop`,
-                      slug: u.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-                      description: 'Authorized merchant on MegaMarket platform.',
-                      logo: 'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80',
-                      phone: '+254 700 000 000',
-                      city: 'Nairobi',
-                      status: u.vendorStatus || 'approved',
-                      createdAt: new Date().toISOString(),
-                      rating: 5.0,
-                      totalSales: 0,
-                    };
-                    return [newV, ...prev];
-                  } else if (u.vendorStatus && exists.status !== u.vendorStatus) {
-                    return prev.map((v) => (v.id === u.vendorId ? { ...v, status: u.vendorStatus } : v));
-                  }
-                  return prev;
+                setSessionVendor({
+                  id: u.vendorId,
+                  userId: u.id,
+                  storeName: `${u.name}'s Shop`,
+                  slug: u.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                  description: 'Authorized merchant on MegaMarket platform.',
+                  logo: '',
+                  phone: typeof u.phone === 'string' ? u.phone : '',
+                  city: 'Nairobi',
+                  status: u.vendorStatus || 'approved',
+                  createdAt: new Date().toISOString(),
+                  rating: 5.0,
+                  totalSales: 0,
                 });
+
+                if (u.role === 'vendor' && u.vendorStatus === 'approved') {
+                  void refreshVendorProducts();
+                }
+              }
+
+              if (mappedUser.role === 'admin') {
+                loadAdminData(mappedUser);
               }
             } else {
               setSessionUser(null);
+              setSessionVendor(null);
               setIsLoggedIn(false);
             }
           }
@@ -341,7 +600,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     : null;
   const isCurrentUserRootAdmin = isAuthorizedAdmin;
-  const currentVendor = currentUser?.vendorId ? vendors.find((v) => v.id === currentUser.vendorId) || null : null;
+  const currentVendor = currentUser?.vendorId
+    ? vendors.find((v) => v.id === currentUser.vendorId) ||
+      (sessionVendor && sessionVendor.id === currentUser.vendorId ? sessionVendor : null)
+    : null;
 
   const backendSecurityProfile: BackendSecurityProfile = {
     level: 'low_unlinked',
@@ -395,12 +657,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     // Clear current user, cart, and all user-specific state
     setSessionUser(null);
+    setSessionVendor(null);
     setCurrentUserId(null);
     setIsLoggedIn(false);
     setCart([]);
-    localStorage.removeItem(STORAGE_KEYS.CART);
-    setUsers(SEED_USERS);
-    setVendors(SEED_VENDORS);
+    try {
+      localStorage.removeItem(STORAGE_KEYS.CART);
+    } catch {
+      // ignore storage errors
+    }
+    setUsers([]);
+    setVendors([]);
+    setVendorProducts([]);
+    setVendorProductsError(null);
+    setAdminDataError(null);
     setOrders(SEED_ORDERS);
     setIsConfirmLogoutOpen(false);
 
@@ -424,26 +694,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  // Switch active user persona
-  const switchUser = (userId: string) => {
-    setCurrentUserId(userId);
-    setIsLoggedIn(true);
-    const u = users.find((item) => item.id === userId);
-    if (u) {
-      setSessionUser(u);
-    }
-  };
+  const pendingVerificationRolesRef = useRef<Map<string, 'customer' | 'vendor'>>(new Map());
 
-  // Direct login with email address & password to the server API
-  const loginWithEmail = async (email: string, password?: string) => {
+  // Direct login with email address & typed password to the server API
+  const loginWithEmail = async (email: string, password: string): Promise<AuthActionResult> => {
     const normalized = email.toLowerCase().trim();
-    const payloadPassword = password || (
-      normalized === 'admin@megamarket.co.ke'
-        ? 'AdminPassword2026!'
-        : normalized === 'vendor@megamarket.co.ke'
-        ? 'VendorPassword2026!'
-        : 'CustomerPassword2026!'
-    );
+    if (!normalized || !password) {
+      return {
+        success: false,
+        message: 'Email address and password are required.',
+      };
+    }
 
     try {
       const res = await fetch('/api/auth/login', {
@@ -452,15 +713,41 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         credentials: 'include',
         body: JSON.stringify({
           email: normalized,
-          password: payloadPassword,
+          password,
         }),
       });
 
-      const data = await res.json();
+      const data = await parseApiJson(res);
       if (!res.ok) {
         return {
           success: false,
           message: data.error || 'Invalid email or password',
+        };
+      }
+
+      if (data.needsVerification) {
+        const localUser = users.find((item) => item.email.toLowerCase() === normalized);
+        const resolvedRole: 'customer' | 'vendor' =
+          data.role === 'vendor' || data.role === 'customer'
+            ? data.role
+            : pendingVerificationRolesRef.current.get(normalized) ||
+              (localUser?.role === 'vendor' ? 'vendor' : 'customer');
+        return {
+          success: true,
+          needsVerification: true,
+          email: normalized,
+          role: resolvedRole,
+          maskedEmail: data.maskedEmail || normalized,
+          message:
+            data.message ||
+            'Please verify your email address before signing in. A verification code has been sent.',
+        };
+      }
+
+      if (!data.user || !data.user.id) {
+        return {
+          success: false,
+          message: data.error || 'The server did not return account details. Please try again.',
         };
       }
 
@@ -469,7 +756,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         id: u.id,
         email: u.email,
         fullName: u.name,
-        phoneNumber: '+254 700 000 000',
+        phoneNumber: typeof u.phone === 'string' ? u.phone : '',
         role: u.role,
         vendorId: u.vendorId,
         createdAt: new Date().toISOString(),
@@ -479,47 +766,41 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setCurrentUserId(u.id);
       setIsLoggedIn(true);
 
-      // Make sure user exists in local list for display
-      setUsers((prev) => {
-        const exists = prev.find((item) => item.id === u.id || item.email.toLowerCase() === normalized);
-        if (!exists) return [mappedUser, ...prev];
-        return prev.map((item) => (item.id === u.id || item.email.toLowerCase() === normalized ? mappedUser : item));
-      });
-
-      // If vendor, update or insert in vendors array
       if (u.vendorId) {
-        setVendors((prev) => {
-          const vExists = prev.find((v) => v.id === u.vendorId);
-          if (!vExists) {
-            const newV: Vendor = {
-              id: u.vendorId,
-              userId: u.id,
-              storeName: `${u.name}'s Shop`,
-              slug: u.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-              description: 'Authorized merchant on MegaMarket platform.',
-              logo: 'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80',
-              phone: '+254 700 000 000',
-              city: 'Nairobi',
-              status: u.vendorStatus || 'approved',
-              createdAt: new Date().toISOString(),
-              rating: 5.0,
-              totalSales: 0,
-            };
-            return [newV, ...prev];
-          }
-          return prev;
+        setSessionVendor({
+          id: u.vendorId,
+          userId: u.id,
+          storeName: `${u.name}'s Shop`,
+          slug: u.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          description: 'Authorized merchant on MegaMarket platform.',
+          logo: '',
+          phone: typeof u.phone === 'string' ? u.phone : '',
+          city: 'Nairobi',
+          status: u.vendorStatus || 'approved',
+          createdAt: new Date().toISOString(),
+          rating: 5.0,
+          totalSales: 0,
         });
+        if (u.role === 'vendor' && u.vendorStatus === 'approved') {
+          void refreshVendorProducts();
+        }
+      } else {
+        setSessionVendor(null);
+        setVendorProducts([]);
+      }
+
+      if (mappedUser.role === 'admin') {
+        await loadAdminData(mappedUser);
       }
 
       return {
         success: true,
-        message: data.message || `Signed in as ${u.name} (${u.role.toUpperCase()}).`,
+        message: data.message || `Signed in as ${u.name} (${String(u.role || 'customer').toUpperCase()}).`,
       };
-    } catch (err: any) {
-      console.error('Login network error:', err);
+    } catch {
       return {
         success: false,
-        message: err.message || 'Network error during login.',
+        message: 'Could not reach the server. Please check your connection and try again.',
       };
     }
   };
@@ -535,7 +816,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     storeDescription?: string;
     city?: string;
     acceptedTerms: boolean;
-  }) => {
+    website?: string;
+  }): Promise<AuthActionResult> => {
+    const normalizedEmail = userData.email.toLowerCase().trim();
+    const trimmedPhone = userData.phoneNumber?.trim() || undefined;
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
@@ -543,20 +827,43 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         credentials: 'include',
         body: JSON.stringify({
           name: userData.fullName,
-          email: userData.email,
+          email: normalizedEmail,
+          phone: trimmedPhone,
           password: userData.password,
           role: userData.role,
           storeName: userData.storeName,
           storeDescription: userData.storeDescription,
           acceptedTerms: userData.acceptedTerms,
+          website: userData.website,
         }),
       });
 
-      const data = await res.json();
+      const data = await parseApiJson(res);
       if (!res.ok) {
         return {
           success: false,
           message: data.error || 'Registration failed.',
+        };
+      }
+
+      pendingVerificationRolesRef.current.set(normalizedEmail, userData.role);
+
+      if (data.needsVerification) {
+        return {
+          success: true,
+          needsVerification: true,
+          email: normalizedEmail,
+          role: userData.role,
+          maskedEmail: data.maskedEmail || normalizedEmail,
+          message:
+            data.message || 'Account created! Please enter the verification code sent to your email.',
+        };
+      }
+
+      if (!data.user || !data.user.id) {
+        return {
+          success: false,
+          message: data.error || 'Registration could not be completed. Please try again.',
         };
       }
 
@@ -584,7 +891,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           storeName: userData.storeName || `${u.name}'s Shop`,
           slug: (userData.storeName || u.name).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
           description: userData.storeDescription || 'Newly registered vendor store on MegaMarket.',
-          logo: 'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80',
+          logo: '',
           phone: userData.phoneNumber || '+254 700 000 000',
           city: userData.city || 'Nairobi',
           status: 'pending', // Pending admin approval
@@ -599,11 +906,87 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         success: true,
         message: data.message || 'Account registered successfully.',
       };
-    } catch (err: any) {
-      console.error('Registration network error:', err);
+    } catch {
       return {
         success: false,
-        message: err.message || 'Network error during registration.',
+        message: 'Could not reach the server during registration. Please try again.',
+      };
+    }
+  };
+
+  // Verify email address using 6-digit code
+  const verifyEmail = async (
+    email: string,
+    code: string
+  ): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch('/api/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: email.toLowerCase().trim(),
+          code: code.trim(),
+        }),
+      });
+
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return {
+          success: false,
+          message: data.error || 'Invalid or expired verification code.',
+        };
+      }
+
+      return {
+        success: true,
+        message: data.message || 'Email confirmed',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Could not verify your code right now. Please try again.',
+      };
+    }
+  };
+
+  // Resend verification code to email
+  const resendCode = async (email: string): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch('/api/auth/resend-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: email.toLowerCase().trim(),
+          purpose: 'verify',
+        }),
+      });
+
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        const waitHint =
+          typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0
+            ? ` Please wait ${data.retryAfterSeconds} seconds before trying again.`
+            : '';
+        const rawError = data.error || 'Could not resend verification code.';
+        const hasWaitAlready = /\d+\s*(s|sec|second|minute)/i.test(rawError);
+        return {
+          success: false,
+          message: hasWaitAlready ? rawError : `${rawError}${waitHint}`,
+        };
+      }
+
+      return {
+        success: true,
+        message:
+          data.message ||
+          'If an account matching this email requires verification, a code has been sent.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Could not resend the verification code right now. Please try again.',
       };
     }
   };
@@ -636,9 +1019,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       storeName: storeData.storeName,
       slug: storeData.storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
       description: storeData.description,
-      logo:
-        storeData.logo ||
-        'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80',
+      logo: storeData.logo || '',
       phone: storeData.phone,
       city: storeData.city,
       status: isRootAdmin(currentUser) ? 'approved' : 'pending',
@@ -671,8 +1052,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // Admin approval / suspension / reinstatement of vendors
-  // Enforces exclusive root rights: Calls backend /api/admin/vendors/:id/status
-  const adminSetVendorStatus = (vendorId: string, status: VendorStatus): { success: boolean; message: string } => {
+  // Enforces exclusive root rights: Calls backend /api/admin/vendors/:id/status then refetches from server
+  const adminSetVendorStatus = async (
+    vendorId: string,
+    status: VendorStatus
+  ): Promise<{ success: boolean; message: string }> => {
     if (!isRootAdmin(currentUser)) {
       return {
         success: false,
@@ -680,29 +1064,38 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
-    const target = vendors.find((v) => v.id === vendorId);
-    if (!target) return { success: false, message: 'Vendor store not found.' };
+    try {
+      const res = await fetch(`/api/admin/vendors/${vendorId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ status }),
+      });
 
-    // Fire API call with credentials (httpOnly cookie)
-    fetch(`/api/admin/vendors/${vendorId}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ status }),
-    }).catch((err) => console.error('Failed to sync vendor status with server:', err));
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return {
+          success: false,
+          message: data.error || 'Failed to update vendor status.',
+        };
+      }
 
-    setVendors((prev) =>
-      prev.map((v) => (v.id === vendorId ? { ...v, status } : v))
-    );
+      await loadAdminData();
 
-    return {
-      success: true,
-      message: `Store "${target.storeName}" has been set to ${status.toUpperCase()}.`,
-    };
+      return {
+        success: true,
+        message: data.message || `Vendor store status updated to ${status.toUpperCase()}.`,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Could not reach the server to update vendor status. Please try again.',
+      };
+    }
   };
 
-  // Delete Vendor: Enforces exclusive root rights: Calls backend /api/admin/vendors/:id
-  const deleteVendor = (vendorId: string): { success: boolean; message: string } => {
+  // Delete Vendor: Enforces exclusive root rights: Calls backend /api/admin/vendors/:id then refetches
+  const deleteVendor = async (vendorId: string): Promise<{ success: boolean; message: string }> => {
     if (!isRootAdmin(currentUser)) {
       return {
         success: false,
@@ -710,31 +1103,37 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
-    const target = vendors.find((v) => v.id === vendorId);
-    if (!target) return { success: false, message: 'Vendor store not found.' };
+    try {
+      const res = await fetch(`/api/admin/vendors/${vendorId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
 
-    fetch(`/api/admin/vendors/${vendorId}`, {
-      method: 'DELETE',
-      credentials: 'include',
-    }).catch((err) => console.error('Failed to sync vendor delete with server:', err));
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return {
+          success: false,
+          message: data.error || 'Failed to delete vendor store.',
+        };
+      }
 
-    // Remove vendor's products from inventory
-    setProducts((prev) => prev.filter((p) => p.vendorId !== vendorId));
-    // Remove vendor profile
-    setVendors((prev) => prev.filter((v) => v.id !== vendorId));
-    // Unlink vendorId from associated user
-    setUsers((prev) =>
-      prev.map((u) => (u.vendorId === vendorId ? { ...u, vendorId: undefined, role: 'customer' } : u))
-    );
+      setProducts((prev) => prev.filter((p) => p.vendorId !== vendorId));
+      await loadAdminData();
 
-    return {
-      success: true,
-      message: `Vendor store "${target.storeName}" and associated catalog items have been permanently deleted.`,
-    };
+      return {
+        success: true,
+        message: data.message || 'Vendor store and associated catalog items have been permanently deleted.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Could not reach the server to delete vendor store. Please try again.',
+      };
+    }
   };
 
-  // Delete User: Enforces exclusive root rights: Calls backend /api/admin/users/:id
-  const deleteUser = (userId: string): { success: boolean; message: string } => {
+  // Delete User: Enforces exclusive root rights: Calls backend /api/admin/users/:id then refetches
+  const deleteUser = async (userId: string): Promise<{ success: boolean; message: string }> => {
     if (!isRootAdmin(currentUser)) {
       return {
         success: false,
@@ -743,39 +1142,43 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const target = users.find((u) => u.id === userId);
-    if (!target) {
-      return { success: false, message: 'User not found.' };
-    }
-
-    // Protect administrator from self-deletion
-    if (isRootAdmin(target)) {
+    if (target && isRootAdmin(target)) {
       return {
         success: false,
         message: 'Security Constraint: The root administrator account cannot be deleted.',
       };
     }
 
-    fetch(`/api/admin/users/${userId}`, {
-      method: 'DELETE',
-      credentials: 'include',
-    }).catch((err) => console.error('Failed to sync user deletion with server:', err));
+    try {
+      const res = await fetch(`/api/admin/users/${userId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
 
-    // If deleting a vendor user, clean up their vendor store profile and delist catalog products
-    if (target.role === 'vendor' || target.vendorId) {
-      const vId = target.vendorId;
-      setVendors((prev) => prev.filter((v) => v.userId !== userId && v.id !== vId));
-      if (vId) {
-        setProducts((prev) => prev.filter((p) => p.vendorId !== vId));
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return {
+          success: false,
+          message: data.error || 'Failed to delete user.',
+        };
       }
+
+      if (target?.vendorId) {
+        setProducts((prev) => prev.filter((p) => p.vendorId !== target.vendorId));
+      }
+
+      await loadAdminData();
+
+      return {
+        success: true,
+        message: data.message || 'User has been permanently deleted from the platform.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Could not reach the server to delete user. Please try again.',
+      };
     }
-
-    // Remove user record
-    setUsers((prev) => prev.filter((u) => u.id !== userId));
-
-    return {
-      success: true,
-      message: `User "${target.fullName}" (${target.role}) has been permanently deleted from the platform.`,
-    };
   };
 
   // Categories
@@ -791,91 +1194,103 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setCategories((prev) => prev.filter((c) => c.id !== categoryId));
   };
 
-  // Public products: Only active products whose vendors are approved!
-  // This precisely mirrors: Product.objects.filter(is_active=True, vendor__status='approved')
-  // Public products: Filtered via Row-Level Security policy (Rule 3)
-  const publicProducts = products.filter((product) => {
-    const vendor = vendors.find((v) => v.id === product.vendorId);
-    return ProductsRLS.canSelect(product, currentUser, vendor?.status);
-  });
+  // Public products loaded from Turso (/api/products already filters is_active=1 & vendor approved)
+  const publicProducts = products;
 
-  const getProductById = (id: string) => products.find((p) => p.id === id);
+  const getProductById = (id: string) =>
+    products.find((p) => p.id === id) || vendorProducts.find((p) => p.id === id);
 
-  // Add Product: Row-Level multi-tenancy enforcement (Rule 3)
-  const addProduct = (
-    productData: Omit<Product, 'id' | 'createdAt' | 'updatedAt' | 'vendorId' | 'vendorName' | 'rating' | 'reviewCount'>
-  ) => {
-    const rlsCheck = ProductsRLS.canInsert(currentUser);
-    if (!rlsCheck.allowed) {
-      return { success: false, message: `Forbidden: ${rlsCheck.reason || 'Only authenticated vendors can add products.'}` };
+  // Add Product: Calls /api/vendor/products backed by Turso
+  const addProduct = async (
+    productData: VendorProductInput
+  ): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch('/api/vendor/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(productData),
+      });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return { success: false, message: data.error || 'Could not save product.' };
+      }
+
+      await Promise.all([refreshVendorProducts(), loadPublicProducts(), refreshCategories()]);
+      return { success: true, message: data.message || 'Product successfully added to inventory!' };
+    } catch {
+      return { success: false, message: 'Could not reach the server while saving the product.' };
     }
-    const vendor = vendors.find((v) => v.id === currentUser?.vendorId);
-    if (!vendor) {
-      return { success: false, message: 'Vendor profile not found.' };
-    }
-
-    const newProduct: Product = {
-      ...productData,
-      id: `prod-${Date.now()}`,
-      vendorId: vendor.id,
-      vendorName: vendor.storeName,
-      rating: 5.0,
-      reviewCount: 0,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    setProducts((prev) => [newProduct, ...prev]);
-    return { success: true, message: 'Product successfully added to inventory!' };
   };
 
-  // Update Product: Row-Level Security IDOR check (Rule 5: Check who owns it before update or delete)
-  const updateProduct = (productId: string, updates: Partial<Product>) => {
-    const target = products.find((p) => p.id === productId);
-    if (!target) return { success: false, message: 'Product not found (404)' };
+  // Update Product: Calls PUT /api/vendor/products/:id backed by Turso
+  const updateProduct = async (
+    productId: string,
+    updates: VendorProductInput
+  ): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch(`/api/vendor/products/${encodeURIComponent(productId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(updates),
+      });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return { success: false, message: data.error || 'Could not update product.' };
+      }
 
-    // Check ownership before update (Rule 5)
-    const ownership = verifyOwnership('product', target, currentUser);
-    if (!ownership.allowed) {
-      return {
-        success: false,
-        message: `Security Alert: IDOR Violation Blocked! ${ownership.reason || "You cannot edit another vendor's product."}`,
-      };
+      await Promise.all([refreshVendorProducts(), loadPublicProducts(), refreshCategories()]);
+      return { success: true, message: data.message || 'Product updated successfully.' };
+    } catch {
+      return { success: false, message: 'Could not reach the server while updating the product.' };
     }
-
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p
-      )
-    );
-    return { success: true, message: 'Product updated successfully.' };
   };
 
-  // Delete Product: Check who owns it before delete (Rule 5)
-  const deleteProduct = (productId: string) => {
-    const target = products.find((p) => p.id === productId);
-    if (!target) return { success: false, message: 'Product not found.' };
+  // Delete Product: Calls DELETE /api/vendor/products/:id backed by Turso
+  const deleteProduct = async (productId: string): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch(`/api/vendor/products/${encodeURIComponent(productId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return { success: false, message: data.error || 'Could not delete product.' };
+      }
 
-    const ownership = verifyOwnership('product', target, currentUser);
-    if (!ownership.allowed) {
-      return {
-        success: false,
-        message: `Access Denied: ${ownership.reason || 'You do not own this product.'}`,
-      };
+      await Promise.all([refreshVendorProducts(), loadPublicProducts(), refreshCategories()]);
+      return { success: true, message: data.message || 'Product removed.' };
+    } catch {
+      return { success: false, message: 'Could not reach the server while deleting the product.' };
     }
-
-    setProducts((prev) => prev.filter((p) => p.id !== productId));
-    return { success: true, message: 'Product removed.' };
   };
 
-  const toggleProductActive = (productId: string) => {
-    const target = products.find((p) => p.id === productId);
-    if (!target || !currentUser) return;
-    if (currentUser.role !== 'admin' && target.vendorId !== currentUser.vendorId) return;
+  const toggleProductActive = async (
+    productId: string
+  ): Promise<{ success: boolean; message: string }> => {
+    const target = vendorProducts.find((p) => p.id === productId);
+    if (!target) {
+      return { success: false, message: 'Product not found.' };
+    }
 
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? { ...p, isActive: !p.isActive } : p))
-    );
+    try {
+      const res = await fetch(`/api/vendor/products/${encodeURIComponent(productId)}/active`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ isActive: !target.isActive }),
+      });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        return { success: false, message: data.error || 'Could not update product visibility.' };
+      }
+
+      await Promise.all([refreshVendorProducts(), loadPublicProducts(), refreshCategories()]);
+      return { success: true, message: data.message || 'Product visibility updated.' };
+    } catch {
+      return { success: false, message: 'Could not reach the server while updating visibility.' };
+    }
   };
 
   // Add customer feedback review and recalculate rating
@@ -1125,7 +1540,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }),
       });
       if (!res.ok) throw new Error('Quote service error');
-      return await res.json();
+      const data = await parseApiJson(res);
+      if (data.error && !data.quoteId) throw new Error(data.error);
+      return data as {
+        quoteId: string;
+        quoteToken: string;
+        subtotal: number;
+        shippingFee: number;
+        vat: number;
+        totalAmount: number;
+        priceTamperingDetected: boolean;
+      };
     } catch {
       const subtotal = items.reduce((sum, it) => {
         const prod = products.find((p) => p.id === it.productId) || it.product;
@@ -1156,7 +1581,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const res = await fetch('/api/auth/me', {
         credentials: 'include',
       });
-      const data = await res.json();
+      const data = await parseApiJson(res);
       const isSuper = data.user?.role === 'admin' || email.toLowerCase().trim() === 'admin@megamarket.co.ke';
       const roleResult: 'admin' | 'vendor' | 'customer' = isSuper ? 'admin' : (claimedRole === 'vendor' ? 'vendor' : 'customer');
       return {
@@ -1192,7 +1617,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(emailData),
       });
-      const data = await res.json();
+      const data = await parseApiJson(res);
       if (res.status === 429) {
         return {
           success: false,
@@ -1225,7 +1650,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const res = await fetch('/api/security/audit', {
         credentials: 'include',
       });
-      return await res.json();
+      return await parseApiJson(res);
     } catch {
       return null;
     }
@@ -1242,17 +1667,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Reset to default fresh seed data
   const resetAllData = () => {
-    localStorage.removeItem(STORAGE_KEYS.CART);
-    localStorage.removeItem('megamarket_users_v5');
-    localStorage.removeItem('megamarket_vendors_v5');
-    localStorage.removeItem('megamarket_categories_v5');
-    localStorage.removeItem('megamarket_products_v5');
-    localStorage.removeItem('megamarket_orders_v5');
-    localStorage.removeItem('megamarket_current_user_id_v5');
-    localStorage.removeItem('megamarket_logged_in_v5');
+    try {
+      localStorage.removeItem(STORAGE_KEYS.CART);
+      localStorage.removeItem('megamarket_users_v5');
+      localStorage.removeItem('megamarket_vendors_v5');
+      localStorage.removeItem('megamarket_categories_v5');
+      localStorage.removeItem('megamarket_products_v5');
+      localStorage.removeItem('megamarket_orders_v5');
+      localStorage.removeItem('megamarket_current_user_id_v5');
+      localStorage.removeItem('megamarket_logged_in_v5');
+    } catch {
+      // ignore storage errors
+    }
 
-    setUsers(SEED_USERS);
-    setVendors(SEED_VENDORS);
+    setUsers([]);
+    setVendors([]);
+    setSessionVendor(null);
+    setAdminDataError(null);
     setCategories(SEED_CATEGORIES);
     setProducts(SEED_PRODUCTS);
     setOrders(SEED_ORDERS);
@@ -1277,10 +1708,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         dismissToast,
         registerOnLogout,
         backendSecurityProfile,
-        switchUser,
         loginWithEmail,
         registerUser,
+        verifyEmail,
+        resendCode,
         deleteUser,
+        loadAdminData,
+        isAdminDataLoading,
+        adminDataError,
         calculateServerQuote,
         verifyRoleWithServer,
         sendContactEmail,
@@ -1294,8 +1729,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         categories,
         addCategory,
         deleteCategory,
+        refreshCategories,
         products,
         publicProducts,
+        totalProducts,
+        hasMoreProducts,
+        isProductsLoading,
+        productsError,
+        loadPublicProducts,
+        vendorProducts,
+        isVendorProductsLoading,
+        vendorProductsError,
+        refreshVendorProducts,
         addProduct,
         updateProduct,
         deleteProduct,

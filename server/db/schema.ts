@@ -1,12 +1,11 @@
 /**
  * Database Schema Definition for MegaMarket Turso SQLite Database
- * 
+ *
  * Tables:
- * - users: id, name, email UNIQUE, password_hash, role, created_at
- * - vendors: id, user_id, shop_name, description, logo, status, created_at
- * - reports: id, reference_number, report_type, target_id, description, contact_email, status, created_at
- * 
- * Security: Passwords are NEVER stored in plain-text (strictly hashed with bcrypt).
+ * - users, vendors, reports, email_codes
+ * - categories: id, name, slug
+ * - products: id, vendor_id, category_id, title, slug, description, price_kes, original_price_kes, stock, is_active, is_featured, created_at, updated_at
+ * - product_images: id, product_id, position, mime, data, size_bytes
  */
 
 export const SCHEMA_STATEMENTS: string[] = [
@@ -14,6 +13,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+    phone TEXT,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('customer', 'vendor', 'admin')),
     email_verified INTEGER NOT NULL DEFAULT 0,
@@ -50,16 +50,52 @@ export const SCHEMA_STATEMENTS: string[] = [
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT UNIQUE NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    vendor_id TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    description TEXT NOT NULL,
+    price_kes INTEGER NOT NULL CHECK(price_kes > 0),
+    original_price_kes INTEGER NULL,
+    stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_featured INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (vendor_id) REFERENCES vendors(id) ON DELETE CASCADE,
+    FOREIGN KEY (category_id) REFERENCES categories(id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS product_images (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`,
   `CREATE INDEX IF NOT EXISTS idx_vendors_user_id ON vendors(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_reports_ref ON reports(reference_number)`,
-  `CREATE INDEX IF NOT EXISTS idx_email_codes_user_purpose ON email_codes(user_id, purpose)`
+  `CREATE INDEX IF NOT EXISTS idx_email_codes_user_purpose ON email_codes(user_id, purpose)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_vendor_id ON products(vendor_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_is_active ON products(is_active)`,
+  `CREATE INDEX IF NOT EXISTS idx_product_images_product_pos ON product_images(product_id, position)`
 ];
 
 export interface DbUser {
   id: string;
   name: string;
   email: string;
+  phone?: string | null;
   password_hash: string;
   role: 'customer' | 'vendor' | 'admin';
   email_verified: number;
@@ -96,4 +132,43 @@ export interface DbReport {
   contact_email: string;
   status: 'open' | 'investigating' | 'resolved' | 'dismissed';
   created_at: string;
+}
+
+export interface DbCategory {
+  id: string;
+  name: string;
+  slug: string;
+}
+
+export interface DbProduct {
+  id: string;
+  vendor_id: string;
+  category_id: string;
+  title: string;
+  slug: string;
+  description: string;
+  price_kes: number;
+  original_price_kes: number | null;
+  stock: number;
+  is_active: number;
+  is_featured: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbProductWithMeta extends DbProduct {
+  vendor_name: string;
+  vendor_status: 'pending' | 'approved' | 'suspended';
+  category_name: string;
+  category_slug: string;
+  image_positions: string | null;
+}
+
+export interface DbProductImage {
+  id: string;
+  product_id: string;
+  position: number;
+  mime: string;
+  data: Uint8Array | ArrayBuffer;
+  size_bytes: number;
 }

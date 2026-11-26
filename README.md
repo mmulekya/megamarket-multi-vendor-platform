@@ -1,174 +1,68 @@
 # MegaMarket Multi-Vendor E-Commerce Platform
 
-A production-grade multi-vendor e-commerce web application featuring server-side role protection, tenant isolation, full-stack session authentication, and persistent cloud storage backed by **Turso (hosted libSQL / SQLite)**. Built with React 19, TypeScript, Tailwind CSS, Express, and `@libsql/client/web`.
+A multi-vendor e-commerce web application featuring server-side role protection, tenant isolation, HTTP-only session authentication, email verification, database-backed product catalog & images, and persistent cloud storage backed by **Turso (hosted libSQL / SQLite)**. Built with React 19, TypeScript, Tailwind CSS, Express, and `@libsql/client/web`.
 
-> **Important**: Application data (users, vendors, customer reports) lives entirely in your hosted **Turso database**. Because data is stored in Turso's cloud infrastructure, all records survive redeploys, server restarts, container rebuilding, and zip file exports without data loss. Local `.sqlite` files are not used.
+> **Data Scope**: Users, email verification codes, vendor stores, categories, products, product images, and customer reports live in your hosted **Turso database**. Customer orders and newly posted reviews are currently stored in temporary in-memory state.
 
 ---
 
 ## 🗄️ Turso Database Setup
 
-To provision your hosted database:
-
-### 1. Install the Turso CLI
-```bash
-# macOS / Linux
-curl -sSfL https://get.tur.so/install.sh | bash
-
-# Windows (PowerShell)
-irm https://get.tur.so/install.ps1 | iex
-```
-
-### 2. Log in or Create an Account
-```bash
-turso auth login
-# Or sign up if you don't have an account:
-turso auth signup
-```
-
-### 3. Create a New Database
-```bash
-turso db create megamarket
-```
-
-### 4. Retrieve the Database URL
-```bash
-turso db show megamarket --url
-# Outputs: libsql://megamarket-<your-org>.turso.io
-```
-
-### 5. Generate an Authentication Token
-```bash
-turso db tokens create megamarket
-# Generates a long-lived JWT token for your application
-```
+1. Install the Turso CLI and sign in:
+   ```bash
+   curl -sSfL https://get.tur.so/install.sh | bash
+   turso auth login
+   ```
+2. Create a database and retrieve its URL and token:
+   ```bash
+   turso db create megamarket
+   turso db show megamarket --url
+   turso db tokens create megamarket
+   ```
 
 ---
 
-## 🔐 Secrets to Set
+## 🔐 Secrets & Environment Variables
 
-Configure the following environment variables (in your hosting provider's Secrets panel or in `.env`):
+Configure these environment variables in your hosting provider's Secrets panel or in a local `.env` file (never commit `.env` or real passwords):
 
-| Secret / Variable | Required | Description | Example Value |
-| :--- | :---: | :--- | :--- |
-| `TURSO_DATABASE_URL` | **Yes** | Hosted Turso connection URL starting with `libsql://` | `libsql://megamarket-myorg.turso.io` |
-| `TURSO_AUTH_TOKEN` | **Yes** | Turso authentication token generated with `turso db tokens create` | `eyJhbGciOiJFZERTQ...` |
-| `SESSION_SECRET` | **Yes** | Cryptographic secret key used to sign HTTP-only session cookies (`mm_session`) | `your_strong_random_session_secret_2026` |
-| `ADMIN_EMAIL` | **Yes** | Seed administrator email address | `your-admin@email.com` |
-| `ADMIN_PASSWORD` | **Yes** | Seed administrator password (minimum 8 characters) | choose your own, minimum 8 characters |
-| `GEMINI_API_KEY` | Optional | Google Gemini API key for server-side AI features | `AIzaSy...` |
+| Variable | Required | Description |
+| :--- | :---: | :--- |
+| `TURSO_DATABASE_URL` | **Yes** | Hosted Turso connection URL starting with `libsql://` |
+| `TURSO_AUTH_TOKEN` | **Yes** | Turso auth token generated with `turso db tokens create` |
+| `SESSION_SECRET` | **Yes** (>= 32 chars in prod) | Signs HTTP-only `mm_session` cookies and HMAC verification codes |
+| `ADMIN_EMAIL` | **Yes** | Seed administrator email address |
+| `ADMIN_PASSWORD` | **Yes** (>= 8 chars) | Seed administrator password |
+| `DEMO_VENDOR_PASSWORD` | Optional (>= 8 chars) | Seed password for `vendor@megamarket.co.ke` (skipped with a warning if omitted) |
+| `DEMO_CUSTOMER_PASSWORD` | Optional (>= 8 chars) | Seed password for `customer@megamarket.co.ke` (skipped with a warning if omitted) |
+| `BREVO_API_KEY` | Optional | Brevo transactional email API key for verification codes |
+| `MAIL_FROM_EMAIL` | Optional | Verified sender email address for Brevo |
+| `MAIL_FROM_NAME` | Optional | Sender display name (defaults to `MegaMarket`) |
+| `MAIL_DEBUG` | Optional | Set `true` outside production to log verification codes for testing |
+| `GEMINI_API_KEY` | Optional | Google Gemini API key for server-side AI features |
+| `FRAME_ANCESTORS` | Optional | Space-separated CSP `frame-ancestors` overrides |
+| `ALLOWED_ORIGINS` | Optional | Comma-separated extra hosts allowed by CSRF origin verification |
 
----
-
-## 👥 Seeded Test Accounts
-
-The server seeds the hosted Turso database on startup. All passwords are encrypted with bcrypt (10 salt rounds):
-
-### 1. Root Administrator
-- **Email**: `your-admin@email.com` (configured in `ADMIN_EMAIL`)
-- **Password**: Configured via `ADMIN_PASSWORD` (choose your own, minimum 8 characters)
-- **Role**: `admin`
-- **Capabilities**: Approve, suspend, and delete vendor shops; manage user accounts; review customer counterfeit & fraud reports; inspect security audits.
-
-### 2. Demo Vendor Merchant
-- **Email**: `vendor@megamarket.co.ke`
-- **Password**: `VendorPassword2026!`
-- **Role**: `vendor`
-- **Shop**: *Nairobi Tech & Gadgets* (`status: pending` initially)
-- **Capabilities**: Access Vendor Room, manage store profile, view orders. Publishing products is restricted until administrator approval.
-
-### 3. Demo Customer Shopper
-- **Email**: `customer@megamarket.co.ke`
-- **Password**: `CustomerPassword2026!`
-- **Role**: `customer`
-- **Name**: *Wanjiku Kamau*
-- **Capabilities**: Browse catalog, calculate server-verified quotes, submit counterfeit/fraud reports, checkout with Lipa Na M-Pesa or Cash on Delivery.
+> To share test accounts with lecturers or reviewers, provide the passwords set in your Secrets privately rather than storing them in the repository.
 
 ---
 
 ## 🚀 Running the Project
 
-### 1. Install Dependencies
 ```bash
 npm install
-```
-
-### 2. Configure Environment
-Copy `.env.example` to `.env` and fill in your Turso credentials:
-```bash
-cp .env.example .env
-```
-
-### 3. Development Server
-```bash
-npm run dev
-```
-Starts Express with Vite middleware on [http://localhost:3000](http://localhost:3000).
-
-### 4. Type Checking & Production Build
-```bash
-npm run lint
-npm run build
-```
-
-### 5. Production Start
-```bash
+cp .env.example .env   # Fill in your secrets locally
+npm run dev            # Development server on port 3000 (0.0.0.0)
+npm run lint           # TypeScript type check (tsc --noEmit)
+npm run build          # Production client bundle (dist/)
 NODE_ENV=production node server.ts
 ```
 
 ---
 
-## 🛡️ Security
+## 🛡️ Security Summary
 
-MegaMarket implements defense-in-depth protections strictly enforced in the codebase:
-
-1. **Security Headers (Helmet)**:
-   - **Content-Security-Policy**: Restricts script execution to `'self'`, styles to `'self' 'unsafe-inline'`, images to `'self'`, `data:`, and `https://images.unsplash.com`, fonts to `'self' data:`, connections to `'self'`, and sets `frame-ancestors 'none'`.
-   - **X-Content-Type-Options**: Set to `nosniff` to prevent MIME-type sniffing.
-   - **Referrer-Policy**: Set to `strict-origin-when-cross-origin`.
-   - **Strict-Transport-Security (HSTS)**: 1-year HSTS (`max-age=31536000; includeSubDomains; preload`) enforced in production.
-   - **X-Powered-By**: Disabled on the Express application.
-
-2. **File & Source Code Exposure Defense**:
-   - In production, only the compiled `dist/` directory is served with static assets.
-   - Explicit `build.sourcemap = false` in `vite.config.ts` prevents source map generation.
-   - Server-level route filtering returns a real HTTP 404 for any path starting with a dot (e.g., `/.env`, `/.git`), beginning with `/server`, `/src`, `/node_modules`, or ending in `.env`, `.map`, `.ts`, or `.sqlite`.
-
-3. **Session & Cookie Security**:
-   - Authentication relies strictly on signed, `httpOnly`, `sameSite: 'lax'`, `secure` cookies (`mm_session`).
-   - Session tokens are **never returned in the JSON response body** of `/api/auth/register` or `/api/auth/login`.
-   - Cookie expiration matches the session token (7 days), and cookies are fully invalidated on logout.
-   - In production, the server **refuses to start** if `SESSION_SECRET` is missing or shorter than 32 characters (no default fallback).
-   - `trust proxy` is set to `1` for accurate client IP resolution behind Cloud Run.
-
-4. **CSRF & Origin Verification**:
-   - All state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) verify that the incoming `Origin` or `Referer` header strictly matches the application's host (`req.get('host')`).
-   - Cross-origin requests and requests with spoofed/missing origins are rejected with `HTTP 403 Forbidden`. Open CORS is disabled.
-
-5. **Multi-Tier Rate Limiting**:
-   - Rate limiters track real client IPs:
-     - `POST /api/auth/login`: 5 attempts per 15 minutes per IP (returns HTTP 429).
-     - `POST /api/auth/register`: 5 attempts per hour per IP.
-     - `POST /api/contact/send-email`: 5 attempts per hour per IP.
-     - `POST /api/reports`: 5 attempts per hour per IP.
-     - All `/api/*` endpoints: General limiter of 300 requests per 15 minutes per IP.
-
-6. **Input Sanitization & Injection Prevention**:
-   - JSON request body payload size is capped at `100kb` (`express.json({ limit: '100kb' })`).
-   - String inputs (names, descriptions, inquiry messages, report details) are trimmed, length-bounded, and HTML-escaped.
-   - React components never use `dangerouslySetInnerHTML`.
-   - All database queries use parameterized SQL (`db.execute({ sql, args })`) with the `@libsql/client/web` driver.
-
-7. **Server-Authoritative Pricing & Stock**:
-   - Cart line totals, 16% VAT, delivery fees, and order totals are recalculated strictly on the server (`POST /api/orders/calculate-quote`) using authoritative catalog records.
-   - Client-supplied prices and totals are ignored and rejected.
-
-8. **Role-Based Access Control (RBAC) & Tenant Isolation**:
-   - Protected routes (`/api/admin/*`, `/api/security/audit`, `/api/system/audit`) require verified session tokens with `admin` role.
-   - Audit endpoints strip administrative emails and only display live enforced security statuses.
-   - Vendor routes derive ownership strictly from `req.user.vendorId` in the session; attempts to access another vendor's profile return HTTP 404.
-
-9. **Error Handling & Operational Privacy**:
-   - Global error handler returns generic error messages without exposing stack traces.
-   - Passwords, hashes, JWT tokens, session cookies, and secrets are never printed in console logs.
-
+1. **Security Headers (Helmet)**: CSP restricts `default-src 'self'`, `script-src`, `style-src`, `img-src 'self' data: https:`, `font-src 'self' data:`, `connect-src 'self'`, with HSTS (`max-age=31536000`), `Referrer-Policy: strict-origin-when-cross-origin`, `X-Content-Type-Options: nosniff`, and `X-Powered-By` disabled.
+2. **Sessions & CSRF**: `mm_session` cookies are `httpOnly`, `sameSite: 'lax'`, `secure` in production, 7-day expiry, and never exposed in JSON responses. Mutating requests verify `Origin`/`Referer` against the host.
+3. **Database-Backed Product Catalog & Image Validation**: Product uploads require an authenticated, approved vendor (`requireAuth`, `requireRole('vendor')`, `requireApprovedVendor`), validate magic bytes for JPEG/PNG/WebP (max 400 KB, max 4 images), store binary images in Turso, and scope edits/deletes strictly to `vendor_id = req.user.vendorId` (returning HTTP `404` for cross-vendor IDs).
+4. **Rate Limiting & Server Pricing**: IP-based sliding-window limiters protect auth, contact, and report endpoints; `/api/orders/calculate-quote` reads authoritative product prices from Turso.

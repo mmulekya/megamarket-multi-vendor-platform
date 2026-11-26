@@ -83,6 +83,7 @@ authRouter.post('/register', registerRateLimiter, async (req: Request, res: Resp
     const {
       name,
       email,
+      phone,
       password,
       role,
       storeName,
@@ -126,6 +127,29 @@ authRouter.post('/register', registerRateLimiter, async (req: Request, res: Resp
       });
     }
 
+    // 2b. Validate optional Phone (digits, spaces, "+", "-" and 7 to 15 digits)
+    let cleanPhone: string | null = null;
+    if (phone !== undefined && phone !== null) {
+      if (typeof phone !== 'string') {
+        return res.status(400).json({ error: 'Phone number must be a valid string.' });
+      }
+      const trimmedPhone = phone.trim();
+      if (trimmedPhone.length > 0) {
+        if (!/^[0-9+\-\s]+$/.test(trimmedPhone)) {
+          return res.status(400).json({
+            error: 'Phone number may only contain digits, spaces, "+" and "-".',
+          });
+        }
+        const digitCount = trimmedPhone.replace(/\D/g, '').length;
+        if (digitCount < 7 || digitCount > 15) {
+          return res.status(400).json({
+            error: 'Phone number must contain between 7 and 15 digits.',
+          });
+        }
+        cleanPhone = trimmedPhone;
+      }
+    }
+
     // 3. Validate Password Length (8 to 128 characters)
     if (!password || typeof password !== 'string' || password.length < 8 || password.length > 128) {
       return res.status(400).json({ error: 'Password must be between 8 and 128 characters long.' });
@@ -162,13 +186,14 @@ authRouter.post('/register', registerRateLimiter, async (req: Request, res: Resp
 
       const cleanLogo = typeof storeLogo === 'string' && storeLogo.startsWith('http')
         ? storeLogo.trim().slice(0, 255)
-        : 'https://images.unsplash.com/photo-1572021335469-31706a17aaef?w=200&auto=format&fit=crop&q=80';
+        : '';
 
       await dbHelpers.registerUserAndVendor(
         {
           id: userId,
           name: cleanName,
           email: normalizedEmail,
+          phone: cleanPhone,
           password_hash: passwordHash,
           role: assignedRole,
           email_verified: 0,
@@ -189,6 +214,7 @@ authRouter.post('/register', registerRateLimiter, async (req: Request, res: Resp
         id: userId,
         name: cleanName,
         email: normalizedEmail,
+        phone: cleanPhone,
         password_hash: passwordHash,
         role: assignedRole,
         email_verified: 0,

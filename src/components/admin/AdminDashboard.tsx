@@ -25,6 +25,7 @@ import {
   RefreshCw,
   LogOut,
   ArrowLeft,
+  Tag,
 } from 'lucide-react';
 import { SecurityAuditTerminal } from './SecurityAuditTerminal';
 
@@ -52,6 +53,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
     adminSetVendorStatus,
     deleteVendor,
     deleteUser,
+    loadAdminData,
+    isAdminDataLoading,
+    adminDataError,
     categories,
     addCategory,
     deleteCategory,
@@ -70,6 +74,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'customer' | 'vendor' | 'admin'>('all');
   const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   // Customer & Counterfeit Reports State
   const [reports, setReports] = useState<ReportItem[]>([]);
@@ -92,8 +97,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
   };
 
   React.useEffect(() => {
-    fetchReports();
-  }, []);
+    if (isCurrentUserRootAdmin) {
+      fetchReports();
+      void loadAdminData();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCurrentUserRootAdmin]);
 
   const handleUpdateReportStatus = async (reportId: string, status: 'open' | 'investigating' | 'resolved' | 'dismissed') => {
     try {
@@ -136,9 +145,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
       name: newCategoryName,
       slug: newCategoryName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
       icon: 'Tag',
-      image:
-        newCategoryImage ||
-        'https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=600&auto=format&fit=crop&q=80',
+      image: newCategoryImage.trim(),
       itemCount: 0,
     });
 
@@ -148,48 +155,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
   };
 
   // Handle vendor status moderation
-  const handleVendorStatus = (vendorId: string, status: VendorStatus, storeName: string) => {
+  const handleVendorStatus = async (vendorId: string, status: VendorStatus, storeName: string) => {
     if (!isCurrentUserRootAdmin) {
       showFeedback('Access Denied: Only the administrator has root authorization to accept or alter vendor status.', 'error');
       return;
     }
-    const res = adminSetVendorStatus(vendorId, status);
-    if (res.success) {
-      showFeedback(`Store "${storeName}" has been ${status === 'approved' ? 'ACCEPTED & APPROVED' : status.toUpperCase()}. Products catalog is updated!`, 'success');
-    } else {
-      showFeedback(res.message, 'error');
+    setBusyActionId(vendorId);
+    try {
+      const res = await adminSetVendorStatus(vendorId, status);
+      if (res.success) {
+        showFeedback(`Store "${storeName}" has been ${status === 'approved' ? 'ACCEPTED & APPROVED' : status.toUpperCase()}.`, 'success');
+      } else {
+        showFeedback(res.message, 'error');
+      }
+    } finally {
+      setBusyActionId(null);
     }
   };
 
   // Handle vendor store deletion
-  const handleDeleteVendor = (vendorId: string, storeName: string) => {
+  const handleDeleteVendor = async (vendorId: string, storeName: string) => {
     if (!isCurrentUserRootAdmin) {
       showFeedback('Access Denied: Only the administrator has root authorization to delete vendor stores.', 'error');
       return;
     }
-    if (window.confirm(`Are you sure you want to PERMANENTLY delete store "${storeName}" and delist all associated products?`)) {
-      const res = deleteVendor(vendorId);
+    if (!window.confirm(`Are you sure you want to PERMANENTLY delete store "${storeName}" and delist all associated products?`)) {
+      return;
+    }
+    setBusyActionId(vendorId);
+    try {
+      const res = await deleteVendor(vendorId);
       if (res.success) {
         showFeedback(res.message, 'success');
       } else {
         showFeedback(res.message, 'error');
       }
+    } finally {
+      setBusyActionId(null);
     }
   };
 
   // Handle user deletion (Customer or Vendor)
-  const handleDeleteUser = (userId: string, userName: string, role: string) => {
+  const handleDeleteUser = async (userId: string, userName: string, role: string) => {
     if (!isCurrentUserRootAdmin) {
       showFeedback('Access Denied: Only the administrator has root authorization to delete users.', 'error');
       return;
     }
-    if (window.confirm(`Are you sure you want to permanently delete user "${userName}" (${role})? All associated store profiles and shopping records will be removed.`)) {
-      const res = deleteUser(userId);
+    if (!window.confirm(`Are you sure you want to permanently delete user "${userName}" (${role})? All associated store profiles and shopping records will be removed.`)) {
+      return;
+    }
+    setBusyActionId(userId);
+    try {
+      const res = await deleteUser(userId);
       if (res.success) {
         showFeedback(res.message, 'success');
       } else {
         showFeedback(res.message, 'error');
       }
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -199,9 +223,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
     const q = userSearch.toLowerCase().trim();
     const matchesSearch =
       !q ||
-      u.fullName.toLowerCase().includes(q) ||
-      u.email.toLowerCase().includes(q) ||
-      u.phoneNumber.toLowerCase().includes(q) ||
+      (u.fullName || '').toLowerCase().includes(q) ||
+      (u.email || '').toLowerCase().includes(q) ||
+      (u.phoneNumber || '').toLowerCase().includes(q) ||
+      (u.shopName || '').toLowerCase().includes(q) ||
       u.id.toLowerCase().includes(q);
     return matchesRole && matchesSearch;
   });
@@ -447,21 +472,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
       {/* TAB 1: Vendor Governance Table */}
       {activeTab === 'vendors' && (
         <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xs space-y-4 p-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="font-bold text-sm text-slate-900">Merchant Directory & Governance</h3>
               <p className="text-xs text-slate-500">
                 Grant or revoke vendor selling privileges. Only the administrator is authorized to approve or delete vendor stores.
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => void loadAdminData()}
+              disabled={isAdminDataLoading}
+              aria-label="Refresh vendor list"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 text-xs font-bold transition-colors min-h-[38px] self-start sm:self-auto"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isAdminDataLoading ? 'animate-spin' : ''}`} />
+              <span>{isAdminDataLoading ? 'Refreshing...' : 'Refresh'}</span>
+            </button>
           </div>
 
-          {vendors.length === 0 ? (
+          {adminDataError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{adminDataError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadAdminData()}
+                className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 font-bold hover:bg-rose-100 shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {isAdminDataLoading && vendors.length === 0 ? (
+            <div className="p-10 text-center space-y-2">
+              <RefreshCw className="w-8 h-8 text-purple-600 mx-auto animate-spin" />
+              <p className="text-xs font-semibold text-slate-600">Loading merchants from database...</p>
+            </div>
+          ) : vendors.length === 0 ? (
             <div className="p-8 text-center space-y-2">
               <Store className="w-10 h-10 text-slate-300 mx-auto" />
               <h4 className="font-bold text-sm text-slate-800">No Registered Vendors Yet</h4>
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                All demo vendors have been erased. When real merchants sign in or register in the Vendor Room, their shops will appear here for the administrator's review and approval.
+                When merchants register a store and confirm their email, their shops will appear here for administrator review and approval.
               </p>
             </div>
           ) : (
@@ -480,6 +539,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                   {vendors.map((vendor) => {
                     const vendorProductCount = products.filter((p) => p.vendorId === vendor.id).length;
+                    const isBusy = busyActionId === vendor.id || isAdminDataLoading;
 
                     return (
                       <tr key={vendor.id} className="hover:bg-slate-50/70 transition-colors">
@@ -501,7 +561,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                           </div>
                         </td>
                         <td className="py-3 px-3">
-                          <span className="font-medium text-slate-800 block">{vendor.phone}</span>
+                          {vendor.ownerName && (
+                            <span className="font-semibold text-slate-900 block">{vendor.ownerName}</span>
+                          )}
+                          <span className="font-mono text-slate-700 block">
+                            {vendor.phone || <span className="text-slate-400 italic font-sans">No phone</span>}
+                          </span>
+                          {vendor.ownerEmail && (
+                            <span className="text-[10px] text-slate-500 font-mono block">
+                              {vendor.ownerEmail}
+                            </span>
+                          )}
                           <span className="text-[10px] text-slate-400 font-mono">
                             User ID: {vendor.userId}
                           </span>
@@ -529,37 +599,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                         <td className="py-3 px-3 text-right space-x-1.5 whitespace-nowrap">
                           {vendor.status !== 'approved' && (
                             <button
-                              onClick={() => handleVendorStatus(vendor.id, 'approved', vendor.storeName)}
-                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px] transition-colors shadow-xs"
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleVendorStatus(vendor.id, 'approved', vendor.storeName)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg font-bold text-[11px] transition-colors shadow-xs"
                               title="Accept and approve store for public catalog"
                             >
-                              Accept & Approve
+                              {vendor.status === 'suspended' ? 'Reinstate' : 'Accept & Approve'}
                             </button>
                           )}
 
                           {vendor.status !== 'suspended' && (
                             <button
-                              onClick={() => handleVendorStatus(vendor.id, 'suspended', vendor.storeName)}
-                              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-[11px] transition-colors"
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleVendorStatus(vendor.id, 'suspended', vendor.storeName)}
+                              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg font-bold text-[11px] transition-colors"
                               title="Suspend store"
                             >
                               Suspend
                             </button>
                           )}
 
-                          {vendor.status === 'suspended' && (
-                            <button
-                              onClick={() => handleVendorStatus(vendor.id, 'approved', vendor.storeName)}
-                              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-[11px] transition-colors"
-                              title="Reinstate store"
-                            >
-                              Reinstate
-                            </button>
-                          )}
-
                           <button
-                            onClick={() => handleDeleteVendor(vendor.id, vendor.storeName)}
-                            className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 hover:border-rose-300 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1"
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteVendor(vendor.id, vendor.storeName)}
+                            className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 border border-rose-200 hover:border-rose-300 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1"
                             title="Permanently delete store and its products"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -581,18 +647,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
         <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xs p-5 space-y-4">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-bold text-sm text-slate-900">User Identity & Merchant Accounts</h3>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
                   Exclusive Deletion Authority: The Administrator
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Manage registered customer and merchant records. Only the administrator can accept vendor applications or delete accounts.
+                Manage registered customer and merchant records stored in the database. Only the administrator can accept vendor applications or delete accounts.
               </p>
             </div>
 
-            {/* Role Filter & Search */}
+            {/* Role Filter, Search & Refresh */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
                 <input
@@ -609,6 +675,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                 {(['all', 'customer', 'vendor', 'admin'] as const).map((r) => (
                   <button
                     key={r}
+                    type="button"
                     onClick={() => setUserRoleFilter(r)}
                     className={`px-2.5 py-1 rounded-lg capitalize transition-all ${
                       userRoleFilter === r
@@ -620,119 +687,211 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                   </button>
                 ))}
               </div>
+
+              <button
+                type="button"
+                onClick={() => void loadAdminData()}
+                disabled={isAdminDataLoading}
+                aria-label="Refresh users list"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 text-xs font-bold transition-colors min-h-[34px]"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isAdminDataLoading ? 'animate-spin' : ''}`} />
+                <span>{isAdminDataLoading ? 'Refreshing...' : 'Refresh'}</span>
+              </button>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                <tr>
-                  <th className="py-3 px-3">User Identity</th>
-                  <th className="py-3 px-3">Email (Primary Auth Key)</th>
-                  <th className="py-3 px-3">Phone</th>
-                  <th className="py-3 px-3">Role</th>
-                  <th className="py-3 px-3">Store Association</th>
-                  <th className="py-3 px-3 text-right">Root Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-slate-700">
-                {filteredUsers.map((u) => {
-                  const vendorProfile = u.vendorId
-                    ? vendors.find((v) => v.id === u.vendorId)
-                    : null;
-                  const isProtectedAdmin = u.role === 'admin' || u.id === 'usr_admin_root';
+          {adminDataError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{adminDataError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadAdminData()}
+                className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 font-bold hover:bg-rose-100 shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
-                  return (
-                    <tr key={u.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3 px-3">
-                        <div className="flex items-center gap-2.5">
-                          <div
-                            className={`w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs uppercase ${
-                              u.role === 'admin'
-                                ? 'bg-purple-100 text-purple-700'
-                                : u.role === 'vendor'
-                                ? 'bg-blue-100 text-blue-700'
-                                : 'bg-slate-100 text-slate-700'
-                            }`}
-                          >
-                            {u.fullName.slice(0, 2)}
-                          </div>
-                          <div>
-                            <span className="font-bold text-slate-900 block">{u.fullName}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">ID: {u.id}</span>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-slate-700 font-medium">{u.email}</td>
-                      <td className="py-3 px-3 font-mono text-slate-600">{u.phoneNumber}</td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
-                            u.role === 'admin'
-                              ? 'bg-purple-100 text-purple-800'
-                              : u.role === 'vendor'
-                              ? 'bg-blue-100 text-blue-800'
-                              : 'bg-emerald-100 text-emerald-800'
-                          }`}
-                        >
-                          {u.role}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-slate-600 font-medium">
-                        {vendorProfile ? (
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-blue-700 font-semibold">{vendorProfile.storeName}</span>
-                            <span
-                              className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase ${
-                                vendorProfile.status === 'approved'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : vendorProfile.status === 'pending'
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-rose-100 text-rose-800'
+          {isAdminDataLoading && users.length === 0 ? (
+            <div className="p-10 text-center space-y-2">
+              <RefreshCw className="w-8 h-8 text-purple-600 mx-auto animate-spin" />
+              <p className="text-xs font-semibold text-slate-600">Loading users from database...</p>
+            </div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="p-8 text-center space-y-2 border border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
+              <Users className="w-9 h-9 text-slate-300 mx-auto" />
+              <h4 className="font-bold text-sm text-slate-800">
+                {users.length === 0 ? 'No Users Found in Database' : 'No Matching Users'}
+              </h4>
+              <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                {users.length === 0
+                  ? 'No customer, vendor, or administrator accounts were returned. Try refreshing to sync with the database.'
+                  : 'No user accounts match your current search or role filter.'}
+              </p>
+              {(userSearch.trim() !== '' || userRoleFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserSearch('');
+                    setUserRoleFilter('all');
+                  }}
+                  className="mt-1 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="py-3 px-3">User Identity</th>
+                    <th className="py-3 px-3">Email (Primary Auth Key)</th>
+                    <th className="py-3 px-3">Verification</th>
+                    <th className="py-3 px-3">Phone</th>
+                    <th className="py-3 px-3">Role</th>
+                    <th className="py-3 px-3">Store Association</th>
+                    <th className="py-3 px-3 text-right">Root Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredUsers.map((u) => {
+                    const vendorProfile = u.vendorId
+                      ? vendors.find((v) => v.id === u.vendorId) ||
+                        (u.shopName
+                          ? {
+                              id: u.vendorId,
+                              storeName: u.shopName,
+                              status: u.vendorStatus || ('pending' as VendorStatus),
+                            }
+                          : null)
+                      : null;
+                    const isProtectedAdmin = u.role === 'admin' || u.id === 'usr_admin_root';
+                    const isBusy =
+                      busyActionId === u.id ||
+                      (vendorProfile ? busyActionId === vendorProfile.id : false) ||
+                      isAdminDataLoading;
+
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-2.5">
+                            <div
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs uppercase shrink-0 ${
+                                u.role === 'admin'
+                                  ? 'bg-purple-100 text-purple-700'
+                                  : u.role === 'vendor'
+                                  ? 'bg-blue-100 text-blue-700'
+                                  : 'bg-slate-100 text-slate-700'
                               }`}
                             >
-                              {vendorProfile.status}
-                            </span>
+                              {(u.fullName || 'U').slice(0, 2)}
+                            </div>
+                            <div>
+                              <span className="font-bold text-slate-900 block">{u.fullName}</span>
+                              <span className="text-[10px] text-slate-400 font-mono">ID: {u.id}</span>
+                            </div>
                           </div>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right space-x-1.5 whitespace-nowrap">
-                        {/* Direct Vendor Accept button if pending */}
-                        {vendorProfile && vendorProfile.status === 'pending' && (
-                          <button
-                            onClick={() => handleVendorStatus(vendorProfile.id, 'approved', vendorProfile.storeName)}
-                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px] transition-colors shadow-xs"
-                            title="Accept this pending merchant"
+                        </td>
+                        <td className="py-3 px-3 font-mono text-slate-700 font-medium">{u.email}</td>
+                        <td className="py-3 px-3">
+                          {u.emailVerified ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Verified
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                              <Clock className="w-3 h-3" />
+                              Unverified
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-slate-600">
+                          {u.phoneNumber ? u.phoneNumber : <span className="text-slate-400 font-sans">—</span>}
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
+                              u.role === 'admin'
+                                ? 'bg-purple-100 text-purple-800'
+                                : u.role === 'vendor'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
                           >
-                            Accept Vendor
-                          </button>
-                        )}
-
-                        {/* Delete User button (Exclusive right of the administrator; protected for root admin) */}
-                        {isProtectedAdmin ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-1 rounded-lg">
-                            <Shield className="w-3 h-3 text-purple-600" />
-                            Root Admin (Protected)
+                            {u.role}
                           </span>
-                        ) : (
-                          <button
-                            onClick={() => handleDeleteUser(u.id, u.fullName, u.role)}
-                            className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1"
-                            title="Permanently delete this user"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Delete User</span>
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        <td className="py-3 px-3 text-slate-600 font-medium">
+                          {vendorProfile ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-blue-700 font-semibold">{vendorProfile.storeName}</span>
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase ${
+                                  vendorProfile.status === 'approved'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : vendorProfile.status === 'pending'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {vendorProfile.status}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right space-x-1.5 whitespace-nowrap">
+                          {/* Direct Vendor Accept button if pending */}
+                          {vendorProfile && vendorProfile.status === 'pending' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleVendorStatus(vendorProfile.id, 'approved', vendorProfile.storeName)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg font-bold text-[11px] transition-colors shadow-xs"
+                              title="Accept this pending merchant"
+                            >
+                              Accept Vendor
+                            </button>
+                          )}
+
+                          {/* Delete User button (Exclusive right of the administrator; protected for root admin) */}
+                          {isProtectedAdmin ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-1 rounded-lg">
+                              <Shield className="w-3 h-3 text-purple-600" />
+                              Root Admin (Protected)
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteUser(u.id, u.fullName, u.role)}
+                              className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 disabled:opacity-50 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1"
+                              title="Permanently delete this user"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete User</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -769,7 +928,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                 </label>
                 <input
                   type="url"
-                  placeholder="https://images.unsplash.com/..."
+                  placeholder="Optional image path"
                   value={newCategoryImage}
                   onChange={(e) => setNewCategoryImage(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-purple-500 outline-none font-mono text-[11px]"
@@ -799,11 +958,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
                     className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={cat.image}
-                        alt=""
-                        className="w-12 h-12 rounded-xl object-cover bg-white border border-slate-200 flex-shrink-0"
-                      />
+                      {cat.image ? (
+                        <img
+                          src={cat.image}
+                          alt=""
+                          className="w-12 h-12 rounded-xl object-cover bg-white border border-slate-200 flex-shrink-0"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-slate-400 flex-shrink-0">
+                          <Tag className="w-5 h-5" />
+                        </div>
+                      )}
                       <div className="truncate">
                         <span className="font-bold text-slate-900 text-xs block truncate">
                           {cat.name}

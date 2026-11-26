@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useStore } from '../../context/StoreContext';
 import {
   X,
@@ -12,6 +12,8 @@ import {
   EyeOff,
   Loader2,
   Info,
+  Mail,
+  RefreshCw,
 } from 'lucide-react';
 
 interface AuthModalProps {
@@ -26,6 +28,7 @@ interface AuthModalProps {
  * Full-featured authentication dialog connected to the backend API:
  * - Login: Email + Password with Show/Hide toggle, inline validation, error messages & loading state
  * - Register: Customer or Vendor with Full Name, Email, Password + Confirm Password, Show/Hide toggle
+ * - Verify: 6-digit email verification code flow with 60s resend countdown and role-specific messages
  * - Vendor notice: "Your shop will be reviewed by the administrator before going live."
  */
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -34,18 +37,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode = 'login',
   initialRole = 'customer',
 }) => {
-  const { loginWithEmail, registerUser } = useStore();
+  const { loginWithEmail, registerUser, verifyEmail, resendCode } = useStore();
 
-  const [mode, setMode] = useState<'login' | 'register'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'verify'>(initialMode);
   const [registerRole, setRegisterRole] = useState<'customer' | 'vendor'>(initialRole);
 
-  React.useEffect(() => {
-    if (isOpen) {
-      if (initialMode) setMode(initialMode);
-      if (initialRole) setRegisterRole(initialRole);
-    }
-  }, [isOpen, initialMode, initialRole]);
-
+  // Verification view state
+  const [pendingVerify, setPendingVerify] = useState<{
+    email: string;
+    maskedEmail: string;
+    role: 'customer' | 'vendor';
+  } | null>(null);
+  const [verifyCode, setVerifyCode] = useState('');
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [isResending, setIsResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const verifyInputRef = useRef<HTMLInputElement | null>(null);
 
   // Login form state
   const [loginEmail, setLoginEmail] = useState('');
@@ -59,11 +67,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     email: '',
     password: '',
     confirmPassword: '',
-    phoneNumber: '+254 7',
+    phoneNumber: '',
     storeName: '',
     storeDescription: '',
     city: 'Nairobi',
   });
+  const [website, setWebsite] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [showRegisterPassword, setShowRegisterPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -72,12 +81,46 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     email?: string;
     password?: string;
     confirmPassword?: string;
+    phoneNumber?: string;
     storeName?: string;
     acceptedTerms?: string;
   }>({});
 
   const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      if (initialMode) setMode(initialMode);
+      if (initialRole) setRegisterRole(initialRole);
+      setFeedback(null);
+      setVerifyError(null);
+      setVerifyCode('');
+      setPendingVerify(null);
+      setResendCooldown(0);
+    }
+  }, [isOpen, initialMode, initialRole]);
+
+  // Auto-focus 6-digit input when entering verify view
+  useEffect(() => {
+    if (isOpen && mode === 'verify') {
+      const timer = window.setTimeout(() => {
+        verifyInputRef.current?.focus();
+      }, 50);
+      return () => window.clearTimeout(timer);
+    }
+  }, [isOpen, mode]);
+
+  // 60-second resend countdown timer
+  useEffect(() => {
+    if (!isOpen || mode !== 'verify' || resendCooldown <= 0) {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isOpen, mode, resendCooldown]);
 
   if (!isOpen) return null;
 
@@ -110,6 +153,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIsSubmitting(true);
     try {
       const res = await loginWithEmail(loginEmail.trim(), loginPassword);
+      if (res.success && res.needsVerification) {
+        const targetEmail = res.email || loginEmail.trim().toLowerCase();
+        setPendingVerify({
+          email: targetEmail,
+          maskedEmail: res.maskedEmail || targetEmail,
+          role: res.role || 'customer',
+        });
+        setVerifyCode('');
+        setVerifyError(null);
+        setFeedback(null);
+        setResendCooldown(60);
+        setMode('verify');
+        return;
+      }
+
       if (res.success) {
         setFeedback({ message: res.message, type: 'success' });
         setTimeout(() => {
@@ -135,6 +193,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       email?: string;
       password?: string;
       confirmPassword?: string;
+      phoneNumber?: string;
       storeName?: string;
       acceptedTerms?: string;
     } = {};
@@ -160,6 +219,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       errors.confirmPassword = 'Please confirm your password.';
     } else if (registerForm.password !== registerForm.confirmPassword) {
       errors.confirmPassword = 'Passwords do not match.';
+    }
+
+    const phoneTrimmed = registerForm.phoneNumber.trim();
+    if (phoneTrimmed) {
+      const digitCount = phoneTrimmed.replace(/\D/g, '').length;
+      if (!/^[0-9+\-\s]+$/.test(phoneTrimmed) || digitCount < 7 || digitCount > 15) {
+        errors.phoneNumber = 'Phone number may only use digits, spaces, + or -, and must have 7 to 15 digits.';
+      }
     }
 
     if (registerRole === 'vendor' && (!registerForm.storeName.trim() || registerForm.storeName.trim().length < 2)) {
@@ -188,13 +255,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         fullName: registerForm.fullName.trim(),
         email: registerForm.email.trim(),
         password: registerForm.password,
-        phoneNumber: registerForm.phoneNumber,
+        phoneNumber: registerForm.phoneNumber.trim(),
         role: registerRole,
         storeName: registerForm.storeName.trim(),
         storeDescription: registerForm.storeDescription.trim(),
         city: registerForm.city,
         acceptedTerms,
+        website,
       });
+
+      if (res.success && res.needsVerification) {
+        const targetEmail = res.email || registerForm.email.trim().toLowerCase();
+        setPendingVerify({
+          email: targetEmail,
+          maskedEmail: res.maskedEmail || targetEmail,
+          role: res.role || registerRole,
+        });
+        setVerifyCode('');
+        setVerifyError(null);
+        setFeedback(null);
+        setRegisterErrors({});
+        setResendCooldown(60);
+        setMode('verify');
+        return;
+      }
 
       if (res.success) {
         setFeedback({ message: res.message, type: 'success' });
@@ -214,6 +298,86 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleVerifySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingVerify) return;
+    setVerifyError(null);
+    setFeedback(null);
+
+    const cleanedCode = verifyCode.replace(/\D/g, '');
+    if (cleanedCode.length !== 6) {
+      setVerifyError('Please enter the 6-digit verification code sent to your email.');
+      verifyInputRef.current?.focus();
+      return;
+    }
+
+    setIsVerifying(true);
+    try {
+      const res = await verifyEmail(pendingVerify.email, cleanedCode);
+      if (!res.success) {
+        setVerifyError(res.message);
+        return;
+      }
+
+      const confirmedMessage =
+        pendingVerify.role === 'vendor'
+          ? 'Email confirmed. Your shop is waiting for administrator approval. You can log in to see its status.'
+          : 'Email confirmed. You can log in now.';
+
+      setLoginEmail(pendingVerify.email);
+      setLoginPassword('');
+      setLoginErrors({});
+      setVerifyCode('');
+      setVerifyError(null);
+      setPendingVerify(null);
+      setResendCooldown(0);
+      setMode('login');
+      setFeedback({ message: confirmedMessage, type: 'success' });
+    } catch {
+      setVerifyError('Could not verify your email right now. Please try again.');
+    } finally {
+      setIsVerifying(false);
+    }
+  };
+
+  const handleResendCode = async () => {
+    if (!pendingVerify || isResending || resendCooldown > 0) return;
+    setVerifyError(null);
+    setFeedback(null);
+    setIsResending(true);
+
+    try {
+      const res = await resendCode(pendingVerify.email);
+      if (res.success) {
+        setResendCooldown(60);
+        setVerifyCode('');
+        setFeedback({ message: res.message, type: 'success' });
+        verifyInputRef.current?.focus();
+      } else {
+        setVerifyError(res.message);
+      }
+    } catch {
+      setVerifyError('Could not resend the code right now. Please try again.');
+    } finally {
+      setIsResending(false);
+    }
+  };
+
+  const handleVerifyCodeChange = (raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '').slice(0, 6);
+    setVerifyCode(digitsOnly);
+    if (verifyError) setVerifyError(null);
+  };
+
+  const handleVerifyCodePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    const pastedDigits = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
+    if (pastedDigits) {
+      setVerifyCode(pastedDigits);
+      if (verifyError) setVerifyError(null);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="relative bg-white w-full max-w-md rounded-xl shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
@@ -221,15 +385,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              {mode === 'login' ? 'Sign In to MegaMarket' : 'Create Your Account'}
+              {mode === 'verify'
+                ? 'Check your email'
+                : mode === 'login'
+                ? 'Sign In to MegaMarket'
+                : 'Create Your Account'}
             </h2>
             <p className="text-xs text-slate-500">
-              {mode === 'login'
+              {mode === 'verify'
+                ? 'Enter the 6-digit verification code to confirm your account'
+                : mode === 'login'
                 ? 'Access your orders, wishlist, and vendor dashboard'
                 : 'Join Kenya’s sovereign multi-vendor marketplace'}
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 transition-colors min-h-[44px] min-w-[44px] flex items-center justify-center"
             aria-label="Close dialog"
@@ -238,43 +409,48 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </button>
         </div>
 
-        {/* Tab Switcher */}
-        <div className="flex border-b border-slate-200 bg-slate-100 p-1">
-          <button
-            onClick={() => {
-              setMode('login');
-              setFeedback(null);
-              setLoginErrors({});
-            }}
-            className={`flex-1 py-2.5 text-xs font-bold rounded-md transition-all flex items-center justify-center gap-1.5 min-h-[40px] ${
-              mode === 'login'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <LogIn className="w-4 h-4 text-[#F68B1E]" />
-            <span>SIGN IN</span>
-          </button>
-          <button
-            onClick={() => {
-              setMode('register');
-              setFeedback(null);
-              setRegisterErrors({});
-            }}
-            className={`flex-1 py-2.5 text-xs font-bold rounded-md transition-all flex items-center justify-center gap-1.5 min-h-[40px] ${
-              mode === 'register'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <UserPlus className="w-4 h-4 text-[#F68B1E]" />
-            <span>CREATE ACCOUNT</span>
-          </button>
-        </div>
+        {/* Tab Switcher (Login / Register) */}
+        {mode !== 'verify' && (
+          <div className="flex border-b border-slate-200 bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setFeedback(null);
+                setLoginErrors({});
+              }}
+              className={`flex-1 py-2.5 text-xs font-bold rounded-md transition-all flex items-center justify-center gap-1.5 min-h-[44px] ${
+                mode === 'login'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <LogIn className="w-4 h-4 text-[#F68B1E]" />
+              <span>SIGN IN</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setFeedback(null);
+                setRegisterErrors({});
+              }}
+              className={`flex-1 py-2.5 text-xs font-bold rounded-md transition-all flex items-center justify-center gap-1.5 min-h-[44px] ${
+                mode === 'register'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <UserPlus className="w-4 h-4 text-[#F68B1E]" />
+              <span>CREATE ACCOUNT</span>
+            </button>
+          </div>
+        )}
 
         {/* Feedback Alert */}
         {feedback && (
           <div
+            role="alert"
             className={`mx-5 mt-4 p-3 rounded-lg text-xs font-semibold flex items-start gap-2 border ${
               feedback.type === 'success'
                 ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
@@ -292,7 +468,130 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {/* Content Body */}
         <div className="p-5 max-h-[75vh] overflow-y-auto">
-          {mode === 'login' ? (
+          {mode === 'verify' ? (
+            /* Email Verification Form */
+            <form onSubmit={handleVerifySubmit} className="space-y-4" noValidate>
+              <div className="p-3.5 bg-orange-50/70 rounded-xl border border-orange-200 flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-[#F68B1E]/15 text-[#F68B1E] shrink-0">
+                  <Mail className="w-5 h-5" />
+                </div>
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  We sent a 6-digit code to{' '}
+                  <span className="font-bold text-slate-900">
+                    {pendingVerify?.maskedEmail || pendingVerify?.email}
+                  </span>
+                  . It expires in 15 minutes. Check your spam folder too.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="verify-code-input"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  6-Digit Verification Code *
+                </label>
+                <input
+                  id="verify-code-input"
+                  ref={verifyInputRef}
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={verifyCode}
+                  onChange={(e) => handleVerifyCodeChange(e.target.value)}
+                  onPaste={handleVerifyCodePaste}
+                  aria-invalid={Boolean(verifyError)}
+                  className={`w-full px-4 py-3 text-center text-xl font-mono font-bold tracking-[0.4em] rounded-lg border outline-none min-h-[48px] transition-colors ${
+                    verifyError
+                      ? 'border-rose-500 focus:border-rose-600 focus:ring-1 focus:ring-rose-500 bg-rose-50/30'
+                      : 'border-slate-300 focus:border-[#F68B1E] focus:ring-1 focus:ring-[#F68B1E]'
+                  }`}
+                />
+                {verifyError && (
+                  <div
+                    role="alert"
+                    className="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                    <span>{verifyError}</span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={isVerifying}
+                className="w-full min-h-[44px] bg-[#F68B1E] hover:bg-[#E07A15] disabled:opacity-60 text-white font-bold text-sm rounded-lg shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F68B1E] focus-visible:ring-offset-2"
+              >
+                {isVerifying ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>VERIFYING...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Verify</span>
+                  </>
+                )}
+              </button>
+
+              <div className="pt-1 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={handleResendCode}
+                  disabled={isResending || resendCooldown > 0}
+                  className="w-full min-h-[44px] px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:bg-slate-100 disabled:text-slate-400 text-slate-700 font-semibold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F68B1E]"
+                >
+                  {isResending ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Sending new code...</span>
+                    </>
+                  ) : resendCooldown > 0 ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Resend code ({resendCooldown}s)</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Resend code</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setVerifyCode('');
+                      setVerifyError(null);
+                      setFeedback(null);
+                    }}
+                    className="min-h-[44px] px-2 text-xs text-slate-600 hover:text-[#F68B1E] underline font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F68B1E] rounded-md"
+                  >
+                    Use a different email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setVerifyCode('');
+                      setVerifyError(null);
+                      setFeedback(null);
+                    }}
+                    className="min-h-[44px] px-2 text-xs text-slate-600 hover:text-[#F68B1E] underline font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F68B1E] rounded-md"
+                  >
+                    Back to login
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : mode === 'login' ? (
             /* Sign In Form */
             <form onSubmit={handleEmailLogin} className="space-y-4" noValidate>
               <div>
@@ -357,15 +656,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 )}
               </div>
 
-              <div className="text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
-                <span className="font-semibold text-slate-800">Seed Accounts Ready to Test:</span>
-                <div className="mt-1 space-y-0.5 font-mono text-[10px] text-slate-600">
-                  <div>Admin: admin@megamarket.co.ke / AdminPassword2026!</div>
-                  <div>Vendor: vendor@megamarket.co.ke / VendorPassword2026!</div>
-                  <div>Customer: customer@megamarket.co.ke / CustomerPassword2026!</div>
-                </div>
-              </div>
-
               <button
                 type="submit"
                 disabled={isSubmitting}
@@ -400,7 +690,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </form>
           ) : (
             /* Register Form */
-            <form onSubmit={handleRegister} className="space-y-3.5" noValidate>
+            <form onSubmit={handleRegister} className="space-y-3.5 relative" noValidate>
+              {/* Hidden honeypot field for both customer and vendor */}
+              <input
+                type="text"
+                name="website"
+                value={website}
+                onChange={(e) => setWebsite(e.target.value)}
+                tabIndex={-1}
+                autoComplete="off"
+                aria-hidden="true"
+                className="absolute -left-[9999px] top-auto w-px h-px overflow-hidden opacity-0 pointer-events-none"
+              />
               {/* Account Type Selector */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -575,15 +876,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Phone Number (for M-Pesa & delivery updates)
+                  Phone Number (optional, for M-Pesa & delivery updates)
                 </label>
                 <input
                   type="tel"
                   placeholder="+254 7XX XXX XXX"
                   value={registerForm.phoneNumber}
-                  onChange={(e) => setRegisterForm({ ...registerForm, phoneNumber: e.target.value })}
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 focus:border-[#F68B1E] outline-none font-mono min-h-[44px]"
+                  onChange={(e) => {
+                    setRegisterForm({ ...registerForm, phoneNumber: e.target.value });
+                    if (registerErrors.phoneNumber) setRegisterErrors((prev) => ({ ...prev, phoneNumber: undefined }));
+                  }}
+                  className={`w-full px-3 py-2 text-sm rounded-lg border outline-none font-mono min-h-[44px] ${
+                    registerErrors.phoneNumber
+                      ? 'border-rose-500 focus:border-rose-600 bg-rose-50/30'
+                      : 'border-slate-300 focus:border-[#F68B1E]'
+                  }`}
                 />
+                {registerErrors.phoneNumber && (
+                  <p className="mt-1 text-xs text-rose-600 font-medium flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{registerErrors.phoneNumber}</span>
+                  </p>
+                )}
               </div>
 
               {/* Vendor Specific Inputs */}

@@ -239,17 +239,18 @@ export const INFO_PAGES: Record<string, InfoPageData> = {
         id: 'cookies',
         title: '4. Cookies, Local Storage & No Tracking',
         content: [
-          'We use cookies strictly for essential login sessions ("mm_session"), which are HTTP-only and signed with a server secret so client-side scripts cannot read them.',
+          'We use cookies strictly for essential login sessions ("mm_session"), which are HTTP-only, 7-day signed cookies so client-side scripts cannot read them.',
           'In addition, your browser’s local storage is used solely to remember your shopping cart items ("megamarket_cart_v5") and your chosen display currency ("mm_currency").',
           'We do not use any third-party analytics tools, advertising pixels, behavioral trackers, or session-recording scripts.'
         ]
       },
       {
         id: 'third-party-services',
-        title: '5. Third-Party Image Hosts & Server Exchange Rates',
+        title: '5. Self-Hosted Product Images, Database & Server APIs',
         content: [
-          'Product photographs displayed on MegaMarket may load directly from third-party image hosts over HTTPS.',
-          'Live currency exchange rates are fetched exclusively by our backend server (not directly from your browser), meaning your browser IP address is not sent to the exchange-rate provider.'
+          'Fonts are self-hosted and product photographs uploaded by merchants (JPEG, PNG, or WebP) are stored in our Turso database and served directly from MegaMarket so the storefront does not rely on third-party image CDNs.',
+          'User accounts, verification codes, vendor profiles, categories, products, product images, and issue reports are saved in our hosted Turso database. Customer orders and newly submitted reviews are currently stored only in temporary in-memory session state.',
+          'Live currency exchange rates (open.er-api.com) and verification emails (Brevo) are fetched exclusively by our backend server so your browser IP address is not sent directly to those services.'
         ]
       },
       {
@@ -754,7 +755,7 @@ export const INFO_PAGES: Record<string, InfoPageData> = {
         id: 'inquiry-form-section',
         title: 'Send Us an Inquiry Message',
         content: [
-          'Have a question or feedback? Use the verified form below to transmit your message securely to our team. Submissions are rate-limited to 3 requests per 2 minutes to protect against automated spam.'
+          'Have a question or feedback? Use the verified form below to transmit your message securely to our team. Submissions are rate-limited to 5 requests per hour per IP to protect against automated spam.'
         ]
       }
     ]
@@ -795,33 +796,33 @@ export const INFO_PAGES: Record<string, InfoPageData> = {
         id: 'server-role-checks',
         title: '3. Server-Enforced Role-Based Access Control (RBAC)',
         content: [
-          'All protected operations (e.g. approving a vendor, deleting a user, updating store status) are enforced on the Node.js backend using Express middleware (`requireAuth` and `requireRole("admin")`).',
+          'All protected operations (e.g. approving a vendor, publishing products, deleting a user) are enforced on the Node.js backend using Express middleware (`requireAuth`, `requireRole`, `requireApprovedVendor`).',
           'Client-side state manipulation cannot elevate permissions, bypass moderation checks, or grant administrative rights.'
         ]
       },
       {
         id: 'authoritative-pricing',
-        title: '4. Server-Authoritative Price Calculation',
+        title: '4. Server-Authoritative Pricing & Image Validation',
         content: [
-          'MegaMarket never trusts prices or totals sent from the browser during checkout.',
-          'When an order is submitted, our backend server looks up every item in the authoritative product database and recomputes the exact subtotal, shipping fee, and VAT, completely neutralizing browser price spoofing.'
+          'MegaMarket never trusts prices or totals sent from the browser during checkout. `POST /api/orders/calculate-quote` queries authoritative product prices from the Turso database and recomputes the exact subtotal, shipping fee, and VAT.',
+          'Vendor product photos are verified server-side by binary magic bytes (JPEG, PNG, WebP only, max 400 KB per image and 4 images per product) and served with `X-Content-Type-Options: nosniff`.'
         ]
       },
       {
         id: 'rate-limiting',
         title: '5. Sliding-Window Rate Limiting',
         content: [
-          'Our server employs sliding-window rate limiters to defend against automated abuse:',
+          'Our server employs sliding-window rate limiters per IP address to defend against automated abuse:',
           'Login Endpoint (/api/auth/login): Limited to 5 attempts per 15 minutes per IP to prevent brute-force password guessing.',
-          'Contact & Email Endpoints (/api/contact/send-email, /api/reports): Limited to prevent spam flooding and automated submission bots.'
+          'Contact & Email Endpoints (/api/contact/send-email, /api/reports): Limited to 5 requests per hour per IP to prevent spam flooding.'
         ]
       },
       {
         id: 'input-validation',
         title: '6. Input Validation & IDOR Protection',
         content: [
-          'All API endpoints validate payload fields, string lengths, and email formats.',
-          'Insecure Direct Object Reference (IDOR) checks verify that vendors can only modify, delist, or update order items belonging strictly to their own registered store.'
+          'All API endpoints validate payload fields, string lengths, and email formats, reject HTML markup in product titles/descriptions, and run parameterized SQL queries.',
+          'Insecure Direct Object Reference (IDOR) checks derive ownership strictly from the session `vendorId` and return HTTP 404 if a vendor tries to modify or delete another merchant’s listing.'
         ]
       },
       {
